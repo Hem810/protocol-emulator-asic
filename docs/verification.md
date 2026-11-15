@@ -81,14 +81,16 @@ It found two real gaps, both now closed:
 
 ## Not covered yet
 
-- The design has not been through the Tiny Tapeout flow, so there is no real area, no timing
-  and no layout. What has been done locally:
+- The design has been through the Tiny Tapeout flow once (GitHub `gds` workflow, commit
+  `0f05106`, 8x4 tiles, 20 ns clock): the GDS built, the precheck passed, there were no setup,
+  hold, slew, capacitance or antenna violations, and all 12 end-to-end tests passed on the
+  gate-level netlist. Effective utilisation was 6.7%. The build took 70 minutes and the
+  precheck 34. Also available locally:
   - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
     because the template calls the top-level file `project.v`.)
   - `make synth`: Yosys maps the chip to about 3,100 generic gates and flip-flops, with a
     longest path of 26 gates. This is a rough guide only: it uses no IHP cells and does no
     placement or routing.
-- The end-to-end tests have not been run on a gate-level netlist, because there is none yet.
 - No formal properties and no FPGA run.
 - The top level synchronises every input, so a program sees its inputs two clocks late. The
   emulator does not model this. The end-to-end tests run with it at each program's own clock
