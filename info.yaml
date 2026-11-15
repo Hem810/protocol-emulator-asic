@@ -1,0 +1,61 @@
+# Tiny Tapeout project information
+project:
+  title:        "Protocol Emulator"      # Project title
+  author:       "Hem Viramgama"      # Your name
+  discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  description:  "Reprogrammable protocol emulator (UART, SPI, I2C and more)"      # One line description of what your project does
+  language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
+  clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
+
+  # How many tiles your design occupies? A single tile is about 202x155 uM.
+  tiles: "8x4"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_hem810_protocol_emulator"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "project.v"
+    - "pemu_host.v"
+    - "pemu_core.v"
+    - "pemu_engine.v"
+    - "pemu_fifo.v"
+    - "pemu_progmem.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "IN0"
+  ui[1]: "IN1"
+  ui[2]: "IN2"
+  ui[3]: "IN3 (UART RX)"
+  ui[4]: "IN4"
+  ui[5]: "IN5 / host SPI CS (active low)"
+  ui[6]: "IN6 / host SPI SCK"
+  ui[7]: "IN7 / host SPI MOSI"
+
+  # Outputs
+  uo[0]: "OUT0"
+  uo[1]: "OUT1"
+  uo[2]: "OUT2"
+  uo[3]: "OUT3"
+  uo[4]: "OUT4 (UART TX)"
+  uo[5]: "OUT5"
+  uo[6]: "OUT6"
+  uo[7]: "host SPI MISO"
+
+  # Bidirectional pins
+  uio[0]: "IO8 (SPI CS)"
+  uio[1]: "IO9 (SPI MOSI)"
+  uio[2]: "IO10 (SPI MISO, I2C SCL)"
+  uio[3]: "IO11 (SPI SCK, I2C SDA)"
+  uio[4]: "IO12"
+  uio[5]: "IO13"
+  uio[6]: "IO14"
+  uio[7]: "IO15"
+
+# Do not change!
+yaml_version: 6

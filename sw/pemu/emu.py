@@ -1,0 +1,180 @@
+"""Tick-accurate emulator for ISA v1. See isa.py for the instruction set.
+
+This is the golden model: the RTL engine should match it tick for tick.
+"""
+
+from collections import deque
+
+from . import isa
+from .isa import Instr, Program
+
+
+class Emu:
+    def __init__(self, prog: Program, fifo_depth: int = 4):
+        if not prog.words:
+            raise ValueError("empty program")
+        self.prog = prog
+        self.fifo_depth = fifo_depth
+        self.tx_fifo: deque[int] = deque()  # host -> engine
+        self.rx_fifo: deque[int] = deque()  # engine -> host
+        # Pin inputs, driven by the test bench.
+        self.ui_in = 0
+        self.uio_in = 0
+        self.reset()
+
+    def reset(self):
+        self.pc = 0
+        self.x = self.y = 0
+        self.isr = self.osr = 0
+        self.delay = 0
+        self.uo_out = 0
+        self.uio_out = 0
+        self.uio_oe = 0
+        self.ticks = 0
+        self.tx_fifo.clear()
+        self.rx_fifo.clear()
+
+    # --- host side -------------------------------------------------------
+
+    def host_write(self, data: bytes) -> None:
+        """Queue bytes for PULL. The model's host fifo is unbounded for convenience."""
+        self.tx_fifo.extend(data)
+
+    def host_read(self) -> bytes:
+        data = bytes(self.rx_fifo)
+        self.rx_fifo.clear()
+        return data
+
+    # --- pins ------------------------------------------------------------
+
+    def _is_open_drain(self, idx: int) -> bool:
+        return idx >= 8 and bool((self.prog.opendrain >> (idx - 8)) & 1)
+
+    def read_pin(self, idx: int) -> int:
+        if idx < 8:
+            return (self.ui_in >> idx) & 1
+        bit = idx - 8
+        src = self.uio_out if (self.uio_oe >> bit) & 1 else self.uio_in
+        return (src >> bit) & 1
+
+    def write_pin(self, idx: int, value: int) -> None:
+        if idx < 8:
+            self.uo_out = (self.uo_out & ~(1 << idx)) | (value << idx)
+            return
+        mask = 1 << (idx - 8)
+        if self._is_open_drain(idx):
+            # 0 drives low, 1 releases the pin.
+            self.uio_out &= ~mask
+            self.uio_oe = (self.uio_oe & ~mask) if value else (self.uio_oe | mask)
+        else:
+            self.uio_out = (self.uio_out & ~mask) | (mask if value else 0)
+            self.uio_oe |= mask
+
+    def output_level(self, idx: int) -> int:
+        """The level last written to an output pin."""
+        if idx < 8:
+            return (self.uo_out >> idx) & 1
+        bit = idx - 8
+        if self._is_open_drain(idx):
+            return 0 if (self.uio_oe >> bit) & 1 else 1
+        return (self.uio_out >> bit) & 1
+
+    # --- shift registers -------------------------------------------------
+
+    def _shift_out(self) -> int:
+        if self.prog.msb_first:
+            bit = self.osr >> 7
+            self.osr = (self.osr << 1) & isa.REG_MASK
+        else:
+            bit = self.osr & 1
+            self.osr >>= 1
+        return bit
+
+    def _shift_in(self, bit: int) -> None:
+        if self.prog.msb_first:
+            self.isr = ((self.isr << 1) | bit) & isa.REG_MASK
+        else:
+            self.isr = (self.isr >> 1) | (bit << 7)
+
+    # --- execution -------------------------------------------------------
+
+    def tick(self) -> None:
+        """Advance one tick (= prog.clkdiv clocks)."""
+        self.ticks += 1
+        if self.delay:
+            self.delay -= 1
+            return
+
+        ins = isa.decode(self.prog.words[self.pc])
+        next_pc = self._execute(ins)  # reads pins before the side-set is applied
+        if ins.side:
+            if self.prog.side_pin is None:
+                raise ValueError(f"side-set at pc={self.pc}, but the program has no side pin")
+            self.write_pin(self.prog.side_pin, 1 if ins.side == isa.SIDE_HIGH else 0)
+        if next_pc is not None:
+            self.pc = next_pc
+            self.delay = ins.delay
+
+    def _execute(self, ins: Instr) -> int | None:
+        """Run one instruction. Returns the next pc, or None if it stalled."""
+        next_pc = (self.pc + 1) % len(self.prog.words)
+        pin = ins.arg & 0xF
+
+        if ins.op == isa.OP_JMP:
+            return ins.arg if self._condition(ins.cond) else next_pc
+        if ins.op == isa.OP_WAIT:
+            if self.read_pin(pin) != ins.arg >> 7:
+                return None
+        elif ins.op == isa.OP_IN:
+            self._shift_in(self.read_pin(pin))
+        elif ins.op == isa.OP_OUT:
+            self.write_pin(pin, self._shift_out())
+        elif ins.op == isa.OP_PIN:
+            action = isa.PIN_ACTIONS[ins.arg >> 6]
+            if action == "float":
+                if pin >= 8:
+                    self.uio_oe &= ~(1 << (pin - 8))
+            elif action == "toggle":
+                self.write_pin(pin, self.output_level(pin) ^ 1)
+            else:
+                self.write_pin(pin, 1 if action == "high" else 0)
+        elif ins.op == isa.OP_SET:
+            setattr(self, isa.REGS[ins.arg >> 7], ins.arg & 0x7F)
+        elif ins.op == isa.OP_MISC:
+            sub = ins.arg >> 4
+            if sub == isa.MISC_PULL:
+                if not self.tx_fifo:
+                    return None
+                self.osr = self.tx_fifo.popleft() & isa.REG_MASK
+            elif sub == isa.MISC_PUSH:
+                if len(self.rx_fifo) >= self.fifo_depth:
+                    return None
+                self.rx_fifo.append(self.isr)
+            elif sub == isa.MISC_MOV:
+                setattr(self, isa.REGS[(ins.arg >> 2) & 3], getattr(self, isa.REGS[ins.arg & 3]))
+            else:
+                raise ValueError(f"reserved misc instruction {sub} at pc={self.pc}")
+        else:
+            raise ValueError(f"reserved opcode {ins.op} at pc={self.pc}")
+        return next_pc
+
+    def _condition(self, cond: int) -> bool:
+        if cond & isa.COND_PIN:
+            return self.read_pin(cond & 0xF) == 1
+        if cond >= len(isa.CONDS):
+            raise ValueError(f"reserved jmp condition {cond} at pc={self.pc}")
+        name = isa.CONDS[cond]
+        if name == "always":
+            return True
+        if name == "osr":
+            return self._shift_out() == 1
+        reg = name[0]  # xz, xdec, yz, ydec
+        value = getattr(self, reg)
+        if name.endswith("dec"):
+            setattr(self, reg, (value - 1) & isa.REG_MASK)
+            return value != 0
+        return value == 0
+
+    def run(self, ticks: int) -> None:
+        for _ in range(ticks):
+            self.tick()

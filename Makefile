@@ -1,0 +1,44 @@
+# Convenience targets. Create the venv first:
+#   python3 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
+
+VENV := $(CURDIR)/.venv/bin
+
+SOURCES := project.v pemu_host.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
+
+.PHONY: test test-sw test-rtl mutation lint synth clean
+
+test: test-sw test-rtl
+
+# Assembler + emulator unit tests
+test-sw:
+	cd sw && $(VENV)/python -m pytest -q tests
+
+# cocotb RTL simulation (Icarus Verilog): the chip top level, then the core
+# in lockstep with the emulator
+test-rtl:
+	PATH="$(VENV):$$PATH" $(MAKE) -C test -B
+	cd test && $(VENV)/python -m cocotb_tools.check_results results.xml
+	PATH="$(VENV):$$PATH" $(MAKE) -C test/engine -B
+	cd test/engine && $(VENV)/python -m cocotb_tools.check_results results.xml
+
+# Break the RTL and the firmware on purpose and check that the tests notice
+mutation:
+	$(VENV)/python test/mutation.py
+
+# Verilator lint. The template names the top-level file project.v, which is
+# what -Wno-DECLFILENAME is for.
+lint:
+	cd src && verilator --lint-only -Wall -Wno-DECLFILENAME --top-module tt_um_hem810_protocol_emulator $(SOURCES)
+
+# Rough size: map the chip to generic gates with Yosys, then print the longest
+# path and the cell counts. This is not the Tiny Tapeout flow: it uses no IHP
+# cells and does no placement, routing or timing.
+synth:
+	mkdir -p runs
+	cd src && yosys -q -l ../runs/synth.log -p "read_verilog $(SOURCES); synth -top tt_um_hem810_protocol_emulator -flatten; abc -g AND,NAND,OR,NOR,XOR,XNOR,ANDNOT,ORNOT,MUX; opt_clean; ltp -noff; stat"
+	@grep "Longest topological path" runs/synth.log
+	@awk '/Printing statistics/ {out = ""} {out = out $$0 "\n"} END {printf "%s", out}' runs/synth.log | grep -E 'cells$$|[$$]_'
+
+clean:
+	rm -rf test/sim_build test/results.xml test/tb.fst test/__pycache__
+	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_core.fst

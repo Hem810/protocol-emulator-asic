@@ -1,0 +1,229 @@
+"""Assembler for ISA v1. See isa.py for the instruction set.
+
+Syntax
+    label:                      ; comments start with ';'
+    .define NAME value          ; value is a number or a pin name
+    .clkdiv N                   ; clocks per tick
+    .order lsb|msb              ; shift direction (default lsb)
+    .opendrain PIN [PIN ...]    ; uio pins where writing 1 releases the pin
+    .side PIN                   ; output pin driven by `side low|high`
+
+    jmp [cond,] label           ; cond: always xz xdec yz ydec osr
+    jmp pin PIN, label          ; jump if the input pin is high
+    wait 0|1, PIN
+    in PIN
+    out PIN
+    pull
+    push
+    set x|y, value              ; 0-127
+    mov dst, src                ; x y isr osr
+    pin low|high|float|toggle, PIN
+
+    <instruction> side low|high [n]
+        Optional, on anything but jmp: also drive the side pin, then wait
+        n (0-7) extra ticks.
+
+    PIN is a number, a .define, or ui0-ui7 / uo0-uo7 / uio0-uio7.
+
+Usage: python -m pemu.asm program.s
+"""
+
+import re
+import sys
+
+from . import isa
+from .isa import Instr, Program
+
+MNEMONICS = {"jmp", "wait", "in", "out", "pin", "set", "mov", "pull", "push"}
+
+
+class AsmError(Exception):
+    pass
+
+
+def _pin(tok: str, defines: dict, direction: str) -> int:
+    tok = str(defines.get(tok, tok))
+    m = re.fullmatch(r"(ui|uo|uio)(\d)", tok)
+    if m:
+        bank, n = m.group(1), int(m.group(2))
+        if n > 7 or (bank == "ui" and direction == "out") or (bank == "uo" and direction == "in"):
+            raise AsmError(f"'{tok}' is not a valid {direction}put pin")
+        idx = n + (8 if bank == "uio" else 0)
+    else:
+        idx = _num(tok, defines)
+        if not 0 <= idx <= 15:
+            raise AsmError(f"pin index {idx} out of range 0-15")
+    if direction == "out" and idx == isa.HOST_OUTPUT:
+        raise AsmError("output 7 (uo7) is the host interface's MISO")
+    return idx
+
+
+def _num(tok: str, defines: dict) -> int:
+    tok = str(defines.get(tok, tok))
+    try:
+        return int(tok, 0)
+    except ValueError:
+        raise AsmError(f"expected a number, got '{tok}'") from None
+
+
+def _lookup(tok: str, names: list[str], what: str) -> int:
+    if tok not in names:
+        raise AsmError(f"unknown {what} '{tok}' (expected one of: {', '.join(names)})")
+    return names.index(tok)
+
+
+def _operands(mnemonic: str, ops: list[str], count: int) -> list[str]:
+    if len(ops) != count:
+        raise AsmError(f"'{mnemonic}' takes {count} operand(s), got {len(ops)}")
+    return ops
+
+
+def _directive(text: str, defines: dict, settings: dict) -> None:
+    name, *ops = re.split(r"[,\s]+", text)
+    name = name.lower()
+    if name == ".define":
+        key, value = _operands(name, ops, 2)
+        defines[key] = value
+    elif name == ".clkdiv":
+        settings["clkdiv"] = _num(_operands(name, ops, 1)[0], defines)
+        if not 1 <= settings["clkdiv"] <= isa.MAX_CLKDIV:
+            raise AsmError(f".clkdiv must be 1-{isa.MAX_CLKDIV}")
+    elif name == ".order":
+        order = _operands(name, ops, 1)[0].lower()
+        settings["msb_first"] = _lookup(order, ["lsb", "msb"], "bit order") == 1
+    elif name == ".opendrain":
+        if not ops:
+            raise AsmError(".opendrain needs at least one pin")
+        for tok in ops:
+            idx = _pin(tok, defines, "out")
+            if idx < 8:
+                raise AsmError("only uio pins can be open drain")
+            settings["opendrain"] |= 1 << (idx - 8)
+    elif name == ".side":
+        settings["side_pin"] = _pin(_operands(name, ops, 1)[0], defines, "out")
+    else:
+        raise AsmError(f"unknown directive '{name}'")
+
+
+def _encode(mnemonic: str, ops: list[str], delay: int, side: int, labels: dict, defines: dict, size: int) -> Instr:
+    if mnemonic == "jmp":
+        if delay or side:
+            raise AsmError("jmp cannot take a delay or a side-set")
+        if ops and ops[0].lower() == "pin":
+            _, pin, target = _operands("jmp pin", ops, 3)
+            cond = isa.COND_PIN | _pin(pin, defines, "in")
+        else:
+            if len(ops) == 1:
+                ops = ["always"] + ops
+            name, target = _operands(mnemonic, ops, 2)
+            cond = _lookup(name.lower(), isa.CONDS, "condition")
+        if target not in labels:
+            raise AsmError(f"unknown label '{target}'")
+        if labels[target] >= size:
+            raise AsmError(f"label '{target}' is after the last instruction")
+        return Instr(isa.OP_JMP, labels[target], cond=cond)
+
+    if mnemonic == "wait":
+        level, pin = _operands(mnemonic, ops, 2)
+        if level not in ("0", "1"):
+            raise AsmError("wait level must be 0 or 1")
+        op, arg = isa.OP_WAIT, (int(level) << 7) | _pin(pin, defines, "in")
+    elif mnemonic == "in":
+        op, arg = isa.OP_IN, _pin(_operands(mnemonic, ops, 1)[0], defines, "in")
+    elif mnemonic == "out":
+        op, arg = isa.OP_OUT, _pin(_operands(mnemonic, ops, 1)[0], defines, "out")
+    elif mnemonic == "pin":
+        action, pin = _operands(mnemonic, ops, 2)
+        idx = _pin(pin, defines, "out")
+        if action.lower() == "float" and idx < 8:
+            raise AsmError("only uio pins can float")
+        op, arg = isa.OP_PIN, (_lookup(action.lower(), isa.PIN_ACTIONS, "pin action") << 6) | idx
+    elif mnemonic == "set":
+        reg, value = _operands(mnemonic, ops, 2)
+        imm = _num(value, defines)
+        if not 0 <= imm <= isa.SET_MAX:
+            raise AsmError(f"set value {imm} out of range 0-{isa.SET_MAX}")
+        op, arg = isa.OP_SET, (_lookup(reg.lower(), isa.REGS[:2], "register") << 7) | imm
+    elif mnemonic == "mov":
+        dst, src = (_lookup(r.lower(), isa.REGS, "register") for r in _operands(mnemonic, ops, 2))
+        op, arg = isa.OP_MISC, (isa.MISC_MOV << 4) | (dst << 2) | src
+    else:  # pull, push
+        _operands(mnemonic, ops, 0)
+        op, arg = isa.OP_MISC, (isa.MISC_PULL if mnemonic == "pull" else isa.MISC_PUSH) << 4
+    return Instr(op, arg, delay=delay, side=side)
+
+
+def assemble(source: str) -> Program:
+    defines: dict[str, str] = {}
+    labels: dict[str, int] = {}
+    lines: list[tuple[int, str, list[str], int, int]] = []  # line number, mnemonic, operands, delay, side
+    settings = {"clkdiv": 1, "msb_first": False, "opendrain": 0, "side_pin": None}
+
+    for lineno, raw in enumerate(source.splitlines(), 1):
+        text = raw.split(";", 1)[0].strip()
+        try:
+            while m := re.match(r"(\w+):\s*", text):
+                if m.group(1) in labels:
+                    raise AsmError(f"duplicate label '{m.group(1)}'")
+                labels[m.group(1)] = len(lines)
+                text = text[m.end():]
+            if not text:
+                continue
+            if text.startswith("."):
+                _directive(text, defines, settings)
+                continue
+
+            delay = side = 0
+            if m := re.search(r"\[\s*(\w+)\s*\]$", text):
+                delay = _num(m.group(1), defines)
+                if not 0 <= delay <= isa.MAX_DELAY:
+                    raise AsmError(f"delay {delay} out of range 0-{isa.MAX_DELAY}")
+                text = text[: m.start()].strip()
+            if m := re.search(r"\bside\s+(\w+)$", text):
+                side = 1 + _lookup(m.group(1).lower(), isa.SIDES, "side level")
+                text = text[: m.start()].strip()
+
+            mnemonic, *ops = re.split(r"[,\s]+", text)
+            mnemonic = mnemonic.lower()
+            if mnemonic not in MNEMONICS:
+                raise AsmError(f"unknown instruction '{mnemonic}'")
+            lines.append((lineno, mnemonic, ops, delay, side))
+        except AsmError as e:
+            raise AsmError(f"line {lineno}: {e}") from None
+
+    if len(lines) > isa.PROG_SIZE:
+        raise AsmError(f"program has {len(lines)} instructions, the limit is {isa.PROG_SIZE}")
+
+    words = []
+    for lineno, mnemonic, ops, delay, side in lines:
+        try:
+            if side and settings["side_pin"] is None:
+                raise AsmError("side-set used, but the program has no .side pin")
+            words.append(isa.encode(_encode(mnemonic, ops, delay, side, labels, defines, len(lines))))
+        except AsmError as e:
+            raise AsmError(f"line {lineno}: {e}") from None
+
+    return Program(words=words, **settings)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    with open(argv[1]) as f:
+        try:
+            prog = assemble(f.read())
+        except AsmError as e:
+            print(f"{argv[1]}: {e}", file=sys.stderr)
+            return 1
+    print(
+        f"; clkdiv={prog.clkdiv} order={'msb' if prog.msb_first else 'lsb'}"
+        f" opendrain=0x{prog.opendrain:02x} side_pin={prog.side_pin}"
+    )
+    for addr, word in enumerate(prog.words):
+        print(f"{addr:02x}: {word:04x}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

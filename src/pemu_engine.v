@@ -1,0 +1,247 @@
+/*
+ * Protocol emulator engine: executes instruction set v1 (see sw/pemu/isa.py).
+ *
+ * The emulator in sw/pemu/emu.py is the golden model. This module matches it
+ * tick for tick, which test/engine checks by running both side by side.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+`default_nettype none
+
+module pemu_engine #(
+    parameter ADDR_W = 5  // program memory holds 2**ADDR_W instructions (at most 8)
+) (
+    input  wire              clk,
+    input  wire              rst_n,
+    input  wire              run,            // 0 holds the engine in its reset state
+
+    // Program settings. Change them only while run is low.
+    input  wire [      15:0] cfg_clkdiv,     // clocks per tick, minus one
+    input  wire              cfg_msb_first,  // shift direction of ISR and OSR
+    input  wire [       7:0] cfg_opendrain,  // uio pins where writing 1 releases the pin
+    input  wire [       3:0] cfg_side_pin,   // output pin driven by side-set
+    input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
+
+    // Program memory with a synchronous read: instr is the word that was at
+    // fetch_addr on the previous clock edge.
+    output wire [ADDR_W-1:0] fetch_addr,
+    input  wire [      15:0] instr,
+
+    // Host to engine FIFO
+    input  wire [       7:0] tx_data,
+    input  wire              tx_valid,
+    output wire              tx_pop,
+
+    // Engine to host FIFO
+    output wire [       7:0] rx_data,
+    input  wire              rx_ready,
+    output wire              rx_push,
+
+    // Pins. The inputs must already be synchronised to clk.
+    input  wire [       7:0] ui_in,
+    input  wire [       7:0] uio_in,
+    output reg  [       7:0] uo_out,
+    output reg  [       7:0] uio_out,
+    output reg  [       7:0] uio_oe
+);
+
+  localparam [2:0] OP_JMP = 3'd0, OP_WAIT = 3'd1, OP_IN = 3'd2, OP_OUT = 3'd3;
+  localparam [2:0] OP_PIN = 3'd4, OP_SET = 3'd5, OP_MISC = 3'd6;
+  localparam [3:0] MISC_PULL = 4'd0, MISC_PUSH = 4'd1, MISC_MOV = 4'd2;
+
+  reg [ADDR_W-1:0] pc;
+  reg [       7:0] x, y, isr, osr;
+  reg [       2:0] delay;  // extra ticks left before the next instruction
+  reg [      15:0] div;    // clocks into the current tick
+
+  // ---- Timing ----------------------------------------------------------
+
+  wire tick = (div == cfg_clkdiv);
+  wire exec = run && tick && (delay == 3'd0);  // the instruction is evaluated this clock
+
+  // ---- Decode ----------------------------------------------------------
+
+  wire [2:0] op   = instr[15:13];
+  wire [4:0] cond = instr[12:8];   // JMP only
+  wire [1:0] side = instr[12:11];  // everything but JMP
+  wire [2:0] dly  = instr[10:8];   // everything but JMP
+  wire [7:0] arg  = instr[7:0];
+  wire [3:0] pin  = arg[3:0];
+  wire [3:0] misc = arg[7:4];
+
+  wire is_jmp  = (op == OP_JMP);
+  wire is_pull = (op == OP_MISC) && (misc == MISC_PULL);
+  wire is_push = (op == OP_MISC) && (misc == MISC_PUSH);
+  wire is_mov  = (op == OP_MISC) && (misc == MISC_MOV);
+
+  // ---- Pins as the program sees them -----------------------------------
+
+  // A uio pin that the engine drives reads back as the driven level.
+  wire [15:0] level = {(uio_oe & uio_out) | (~uio_oe & uio_in), ui_in};
+  wire        pin_level = level[pin];
+
+  // The level last written to each output, which is what `pin toggle` flips.
+  wire [15:0] written = {(cfg_opendrain & ~uio_oe) | (~cfg_opendrain & uio_out), uo_out};
+
+  // ---- Shift registers --------------------------------------------------
+
+  wire       osr_bit     = cfg_msb_first ? osr[7] : osr[0];
+  wire [7:0] osr_shifted = cfg_msb_first ? {osr[6:0], 1'b0} : {1'b0, osr[7:1]};
+  wire [7:0] isr_shifted = cfg_msb_first ? {isr[6:0], pin_level} : {pin_level, isr[7:1]};
+
+  // ---- Control flow -----------------------------------------------------
+
+  reg taken;
+  always @(*) begin
+    if (cond[4]) taken = level[cond[3:0]];
+    else
+      case (cond[3:0])
+        4'd0:    taken = 1'b1;
+        4'd1:    taken = (x == 8'd0);
+        4'd2:    taken = (x != 8'd0);
+        4'd3:    taken = (y == 8'd0);
+        4'd4:    taken = (y != 8'd0);
+        4'd5:    taken = osr_bit;
+        default: taken = 1'b0;  // reserved
+      endcase
+  end
+
+  wire stall = ((op == OP_WAIT) && (pin_level != arg[7])) ||
+               (is_pull && !tx_valid) || (is_push && !rx_ready);
+  wire done = exec && !stall;  // the instruction completes this clock
+
+  wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? {ADDR_W{1'b0}} : pc + 1'b1;
+  wire [ADDR_W-1:0] pc_next = !done ? pc : (is_jmp && taken) ? arg[ADDR_W-1:0] : pc_inc;
+
+  // Fetch the next instruction as the current one completes, so instr always
+  // holds the word at pc.
+  assign fetch_addr = run ? pc_next : {ADDR_W{1'b0}};
+
+  assign tx_pop  = done && is_pull;
+  assign rx_push = done && is_push;
+  assign rx_data = isr;
+
+  // ---- Pin writes -------------------------------------------------------
+
+  // Write one output pin. The state is packed as {uio_oe, uio_out, uo_out}.
+  function [23:0] pin_write;
+    input [23:0] state;
+    input [3:0] idx;
+    input value;
+    input [7:0] opendrain;
+    reg [7:0] f_uo, f_uio, f_oe;
+    begin
+      {f_oe, f_uio, f_uo} = state;
+      if (!idx[3]) f_uo[idx[2:0]] = value;
+      else if (opendrain[idx[2:0]]) begin
+        f_uio[idx[2:0]] = 1'b0;  // 0 drives low, 1 releases
+        f_oe[idx[2:0]]  = !value;
+      end else begin
+        f_uio[idx[2:0]] = value;
+        f_oe[idx[2:0]]  = 1'b1;
+      end
+      pin_write = {f_oe, f_uio, f_uo};
+    end
+  endfunction
+
+  reg wr_en, wr_value, float_en;
+  always @(*) begin
+    wr_en    = 1'b0;
+    wr_value = 1'b0;
+    float_en = 1'b0;
+    if (op == OP_OUT) begin
+      wr_en    = 1'b1;
+      wr_value = osr_bit;
+    end else if (op == OP_PIN) begin
+      case (arg[7:6])
+        2'd0: wr_en = 1'b1;  // low
+        2'd1: begin  // high
+          wr_en    = 1'b1;
+          wr_value = 1'b1;
+        end
+        2'd2: float_en = pin[3];  // float: uio pins only
+        default: begin  // toggle
+          wr_en    = 1'b1;
+          wr_value = !written[pin];
+        end
+      endcase
+    end
+  end
+
+  // The instruction's own write first, then the side-set, so the side-set
+  // wins if both target the same pin. A side-set applies even on a stall.
+  wire side_en = exec && !is_jmp && (side != 2'd0);
+
+  reg [23:0] pins_next;
+  always @(*) begin
+    pins_next = {uio_oe, uio_out, uo_out};
+    if (done && wr_en) pins_next = pin_write(pins_next, pin, wr_value, cfg_opendrain);
+    if (done && float_en) pins_next[23:16] = pins_next[23:16] & ~(8'd1 << pin[2:0]);
+    if (side_en) pins_next = pin_write(pins_next, cfg_side_pin, side == 2'd2, cfg_opendrain);
+  end
+
+  // ---- State ------------------------------------------------------------
+
+  reg [7:0] mov_src;
+  always @(*) begin
+    case (arg[1:0])
+      2'd0:    mov_src = x;
+      2'd1:    mov_src = y;
+      2'd2:    mov_src = isr;
+      default: mov_src = osr;
+    endcase
+  end
+
+  always @(posedge clk) begin
+    if (!rst_n || !run) begin
+      pc      <= {ADDR_W{1'b0}};
+      x       <= 8'd0;
+      y       <= 8'd0;
+      isr     <= 8'd0;
+      osr     <= 8'd0;
+      delay   <= 3'd0;
+      div     <= 16'd0;
+      uo_out  <= 8'd0;
+      uio_out <= 8'd0;
+      uio_oe  <= 8'd0;
+    end else begin
+      div <= tick ? 16'd0 : div + 16'd1;
+      pc  <= pc_next;
+      {uio_oe, uio_out, uo_out} <= pins_next;
+
+      if (tick && delay != 3'd0) delay <= delay - 3'd1;
+
+      if (done) begin
+        delay <= is_jmp ? 3'd0 : dly;
+        case (op)
+          OP_JMP: begin
+            // xdec and ydec decrement whether or not the jump is taken.
+            if (cond == 5'd2) x <= x - 8'd1;
+            if (cond == 5'd4) y <= y - 8'd1;
+            if (cond == 5'd5) osr <= osr_shifted;
+          end
+          OP_IN:  isr <= isr_shifted;
+          OP_OUT: osr <= osr_shifted;
+          OP_SET: begin
+            if (arg[7]) y <= {1'b0, arg[6:0]};
+            else x <= {1'b0, arg[6:0]};
+          end
+          OP_MISC: begin
+            if (is_pull) osr <= tx_data;
+            if (is_mov) begin
+              case (arg[3:2])
+                2'd0:    x <= mov_src;
+                2'd1:    y <= mov_src;
+                2'd2:    isr <= mov_src;
+                default: osr <= mov_src;
+              endcase
+            end
+          end
+          default: ;  // WAIT and PIN change no registers; opcode 7 is reserved
+        endcase
+      end
+    end
+  end
+
+endmodule
