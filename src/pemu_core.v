@@ -13,7 +13,7 @@
 `default_nettype none
 
 module pemu_core #(
-    parameter ADDR_W = 5  // program memory holds 2**ADDR_W instructions
+    parameter ADDR_W = 6  // program memory holds 2**ADDR_W instructions
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -24,6 +24,8 @@ module pemu_core #(
     input  wire              cfg_msb_first,
     input  wire [       7:0] cfg_opendrain,
     input  wire [       3:0] cfg_side_pin,
+    input  wire [       3:0] cfg_esc_pin,    // input pin watched by `wait ... escape`
+    input  wire [ADDR_W-1:0] cfg_esc_addr,   // where such a wait jumps to
     input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
 
     // Program load. Write only while run is low.
@@ -31,7 +33,11 @@ module pemu_core #(
     input  wire [ADDR_W-1:0] prog_addr,
     input  wire [      15:0] prog_wdata,
 
-    input  wire              fifo_clear,     // empties both FIFOs
+    input  wire              fifo_clear,     // empties both FIFOs and clears the flags
+
+    // Flags: set by the program, read and cleared by the host.
+    output reg  [       3:0] flags,
+    input  wire [       3:0] flags_clear,    // 1 clears that flag
 
     // Host to engine FIFO. A write while it is full (level 4) is ignored.
     input  wire              tx_wr,
@@ -66,6 +72,13 @@ module pemu_core #(
   wire              tx_full;
   wire              rx_empty;
   wire              _unused = &{tx_full, rx_empty, 1'b0};
+
+  // A flag that the program sets on the clock the host clears it stays set.
+  wire [       3:0] flag_set;
+  always @(posedge clk) begin
+    if (!rst_n || fifo_clear) flags <= 4'd0;
+    else flags <= (flags & ~flags_clear) | flag_set;
+  end
 
   pemu_progmem #(
       .ADDR_W(ADDR_W)
@@ -114,6 +127,8 @@ module pemu_core #(
       .cfg_msb_first(cfg_msb_first),
       .cfg_opendrain(cfg_opendrain),
       .cfg_side_pin (cfg_side_pin),
+      .cfg_esc_pin  (cfg_esc_pin),
+      .cfg_esc_addr (cfg_esc_addr),
       .cfg_last     (cfg_last),
       .fetch_addr   (fetch_addr),
       .instr        (instr),
@@ -123,6 +138,7 @@ module pemu_core #(
       .rx_data      (rx_data),
       .rx_ready     (!rx_full),
       .rx_push      (rx_push),
+      .flag_set     (flag_set),
       .ui_in        (ui_in),
       .uio_in       (uio_in),
       .uo_out       (uo_out),

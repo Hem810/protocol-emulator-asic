@@ -10,7 +10,7 @@
 `default_nettype none
 
 module pemu_progmem #(
-    parameter ADDR_W = 5
+    parameter ADDR_W = 6
 ) (
     input  wire              clk,
     input  wire              we,

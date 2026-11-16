@@ -12,7 +12,7 @@ module tb_core ();
     #1;
   end
 
-  localparam ADDR_W = 5;
+  localparam ADDR_W = 6;
 
   reg               clk;
   reg               rst_n;
@@ -22,6 +22,8 @@ module tb_core ();
   reg               cfg_msb_first;
   reg  [       7:0] cfg_opendrain;
   reg  [       3:0] cfg_side_pin;
+  reg  [       3:0] cfg_esc_pin;
+  reg  [ADDR_W-1:0] cfg_esc_addr;
   reg  [ADDR_W-1:0] cfg_last;
 
   reg               prog_we;
@@ -31,6 +33,9 @@ module tb_core ();
   reg               tx_wr;
   reg  [       7:0] tx_wdata;
   wire [       2:0] tx_level;
+
+  wire [       3:0] flags;
+  reg  [       3:0] flags_clear;
 
   reg               rx_rd;
   wire [       7:0] rx_rdata;
@@ -52,11 +57,15 @@ module tb_core ();
       .cfg_msb_first(cfg_msb_first),
       .cfg_opendrain(cfg_opendrain),
       .cfg_side_pin (cfg_side_pin),
+      .cfg_esc_pin  (cfg_esc_pin),
+      .cfg_esc_addr (cfg_esc_addr),
       .cfg_last     (cfg_last),
       .prog_we      (prog_we),
       .prog_addr    (prog_addr),
       .prog_wdata   (prog_wdata),
       .fifo_clear   (1'b0),
+      .flags        (flags),
+      .flags_clear  (flags_clear),
       .tx_wr        (tx_wr),
       .tx_wdata     (tx_wdata),
       .tx_level     (tx_level),

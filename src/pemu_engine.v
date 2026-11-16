@@ -1,5 +1,5 @@
 /*
- * Protocol emulator engine: executes instruction set v1 (see sw/pemu/isa.py).
+ * Protocol emulator engine: executes instruction set v2 (see sw/pemu/isa.py).
  *
  * The emulator in sw/pemu/emu.py is the golden model. This module matches it
  * tick for tick, which test/engine checks by running both side by side.
@@ -10,7 +10,7 @@
 `default_nettype none
 
 module pemu_engine #(
-    parameter ADDR_W = 5  // program memory holds 2**ADDR_W instructions (at most 8)
+    parameter ADDR_W = 6  // program memory holds 2**ADDR_W instructions (at most 8)
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -21,6 +21,8 @@ module pemu_engine #(
     input  wire              cfg_msb_first,  // shift direction of ISR and OSR
     input  wire [       7:0] cfg_opendrain,  // uio pins where writing 1 releases the pin
     input  wire [       3:0] cfg_side_pin,   // output pin driven by side-set
+    input  wire [       3:0] cfg_esc_pin,    // input pin watched by `wait ... escape`
+    input  wire [ADDR_W-1:0] cfg_esc_addr,   // where such a wait jumps to
     input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
 
     // Program memory with a synchronous read: instr is the word that was at
@@ -38,6 +40,8 @@ module pemu_engine #(
     input  wire              rx_ready,
     output wire              rx_push,
 
+    output wire [       3:0] flag_set,       // one clock high per flag the program sets
+
     // Pins. The inputs must already be synchronised to clk.
     input  wire [       7:0] ui_in,
     input  wire [       7:0] uio_in,
@@ -49,6 +53,7 @@ module pemu_engine #(
   localparam [2:0] OP_JMP = 3'd0, OP_WAIT = 3'd1, OP_IN = 3'd2, OP_OUT = 3'd3;
   localparam [2:0] OP_PIN = 3'd4, OP_SET = 3'd5, OP_MISC = 3'd6;
   localparam [3:0] MISC_PULL = 4'd0, MISC_PUSH = 4'd1, MISC_MOV = 4'd2;
+  localparam [3:0] MISC_PEEK = 4'd3, MISC_FLAG = 4'd4;
 
   reg [ADDR_W-1:0] pc;
   reg [       7:0] x, y, isr, osr;
@@ -74,6 +79,8 @@ module pemu_engine #(
   wire is_pull = (op == OP_MISC) && (misc == MISC_PULL);
   wire is_push = (op == OP_MISC) && (misc == MISC_PUSH);
   wire is_mov  = (op == OP_MISC) && (misc == MISC_MOV);
+  wire is_peek = (op == OP_MISC) && (misc == MISC_PEEK);
+  wire is_flag = (op == OP_MISC) && (misc == MISC_FLAG);
 
   // ---- Pins as the program sees them -----------------------------------
 
@@ -103,16 +110,24 @@ module pemu_engine #(
         4'd3:    taken = (y == 8'd0);
         4'd4:    taken = (y != 8'd0);
         4'd5:    taken = osr_bit;
+        4'd6:    taken = (x != y);
+        4'd7:    taken = !tx_valid;
         default: taken = 1'b0;  // reserved
       endcase
   end
 
-  wire stall = ((op == OP_WAIT) && (pin_level != arg[7])) ||
-               (is_pull && !tx_valid) || (is_push && !rx_ready);
+  // A WAIT whose pin is not at its level yet can give up, if it asks to and
+  // the escape pin is at the level it names.
+  wire waiting = (op == OP_WAIT) && (pin_level != arg[7]);
+  wire escape  = waiting && arg[6] && (level[cfg_esc_pin] == arg[5]);
+
+  wire stall = (waiting && !escape) || ((is_pull || is_peek) && !tx_valid) || (is_push && !rx_ready);
   wire done = exec && !stall;  // the instruction completes this clock
 
   wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? {ADDR_W{1'b0}} : pc + 1'b1;
-  wire [ADDR_W-1:0] pc_next = !done ? pc : (is_jmp && taken) ? arg[ADDR_W-1:0] : pc_inc;
+  wire [ADDR_W-1:0] pc_next = !done ? pc :
+                              escape ? cfg_esc_addr :
+                              (is_jmp && taken) ? arg[ADDR_W-1:0] : pc_inc;
 
   // Fetch the next instruction as the current one completes, so instr always
   // holds the word at pc.
@@ -121,6 +136,8 @@ module pemu_engine #(
   assign tx_pop  = done && is_pull;
   assign rx_push = done && is_push;
   assign rx_data = isr;
+
+  assign flag_set = (done && is_flag) ? (4'd1 << arg[1:0]) : 4'd0;
 
   // ---- Pin writes -------------------------------------------------------
 
@@ -213,7 +230,7 @@ module pemu_engine #(
       if (tick && delay != 3'd0) delay <= delay - 3'd1;
 
       if (done) begin
-        delay <= is_jmp ? 3'd0 : dly;
+        delay <= (is_jmp || escape) ? 3'd0 : dly;
         case (op)
           OP_JMP: begin
             // xdec and ydec decrement whether or not the jump is taken.
@@ -228,7 +245,7 @@ module pemu_engine #(
             else x <= {1'b0, arg[6:0]};
           end
           OP_MISC: begin
-            if (is_pull) osr <= tx_data;
+            if (is_pull || is_peek) osr <= tx_data;
             if (is_mov) begin
               case (arg[3:2])
                 2'd0:    x <= mov_src;

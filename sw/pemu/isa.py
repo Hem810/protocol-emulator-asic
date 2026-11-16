@@ -1,14 +1,16 @@
-"""Instruction set v1.
+"""Instruction set v2.
 
-v0 was a PIO-like strawman. Writing UART, SPI and I2C against it showed what
-was missing; docs/isa-notes.md lists each problem and the change made here.
+v0 was a PIO-like strawman. v1 fixed what transmit-side firmware found wrong
+with it, and v2 adds what receive-side firmware needed. docs/isa-notes.md
+gives the reason for every feature.
 
 Machine state (per engine)
     pc        program counter, wraps to 0 after the last instruction
     x, y      8-bit scratch registers / loop counters
     isr, osr  8-bit input / output shift registers
-    tx fifo   host -> engine bytes, popped by PULL
-    rx fifo   engine -> host bytes, pushed by PUSH
+    tx fifo   host -> engine bytes, read by PULL and PEEK
+    rx fifo   engine -> host bytes, written by PUSH
+    flags     four sticky bits that the program sets and the host reads and clears
 
 Program settings (loaded with the program, fixed while it runs)
     clkdiv     clocks per tick, 1-65536
@@ -16,11 +18,13 @@ Program settings (loaded with the program, fixed while it runs)
     opendrain  the uio pins that are open drain: writing 1 to one of them
                releases it instead of driving it high
     side pin   one output pin that any instruction except JMP can also drive
+    escape     one input pin and one address: a WAIT can give up and jump there
 
 Timing
     One "tick" is `clkdiv` clocks. Every instruction takes 1 tick plus `delay`
-    (0-7) extra ticks; JMP has no delay. PULL, PUSH and WAIT stall (repeat
-    every tick) until they can complete; the delay runs after they complete.
+    (0-7) extra ticks; JMP has no delay. PULL, PEEK, PUSH and WAIT stall
+    (repeat every tick) until they can complete; the delay runs after they
+    complete. A WAIT that escapes jumps at once, without its delay.
     A side-set takes effect on the instruction's first tick, stalled or not.
     Within a tick, pins are read before anything is written.
 
@@ -45,7 +49,10 @@ Encoding (16 bits)
 
     op  mnemonic  argument
     0   JMP       see below
-    1   WAIT      [7] level, [3:0] input pin     stall until pin == level
+    1   WAIT      [7] level, [6] escape on, [5] escape level, [3:0] input pin
+                  Stall until pin == level. With escape on, if the pin is not
+                  at that level and the escape pin == escape level, jump to
+                  the escape address instead.
     2   IN        [3:0] input pin                shift the pin into the ISR
     3   OUT       [3:0] output pin               shift an OSR bit onto the pin
     4   PIN       [7:6] action, [3:0] output pin low / high / float / toggle
@@ -54,6 +61,10 @@ Encoding (16 bits)
                   [7:4] = 1  PUSH                rx fifo = isr (stalls if full)
                   [7:4] = 2  MOV                 [3:2] destination, [1:0] source
                                                  0 = x, 1 = y, 2 = isr, 3 = osr
+                  [7:4] = 3  PEEK                osr = the next tx fifo byte,
+                                                 which stays in the fifo
+                                                 (stalls if empty)
+                  [7:4] = 4  FLAG                [1:0] flag: set that flag
     7   reserved
 
     JMP conditions
@@ -63,6 +74,8 @@ Encoding (16 bits)
     3   yz        y == 0
     4   ydec      y != 0, then y is decremented whether or not the jump is taken
     5   osr       shift one bit out of the OSR; jump if it is 1
+    6   xney      x != y
+    7   empty     the tx fifo is empty
     16+n pin n    input pin n is high
 
     "float" turns a uio pin back into an input.
@@ -78,16 +91,20 @@ MAX_CLKDIV = 65536
 HOST_OUTPUT = 7  # output index taken by the host interface
 SET_MAX = 127
 REG_MASK = 0xFF
+NUM_FLAGS = 4
 
 OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_PIN, OP_SET, OP_MISC = range(7)
-MISC_PULL, MISC_PUSH, MISC_MOV = range(3)
+MISC_PULL, MISC_PUSH, MISC_MOV, MISC_PEEK, MISC_FLAG = range(5)
 
-CONDS = ["always", "xz", "xdec", "yz", "ydec", "osr"]
+CONDS = ["always", "xz", "xdec", "yz", "ydec", "osr", "xney", "empty"]
 COND_PIN = 0x10  # or-ed with an input pin index
 REGS = ["x", "y", "isr", "osr"]  # MOV operands; SET takes the first two
 PIN_ACTIONS = ["low", "high", "float", "toggle"]
 SIDE_NONE, SIDE_LOW, SIDE_HIGH = range(3)
-SIDES = ["low", "high"]  # side field = 1 + index
+LEVELS = ["low", "high"]  # side field = 1 + index; also the escape level
+WAIT_LEVEL = 0x80  # WAIT argument bits
+WAIT_ESCAPE = 0x40
+WAIT_ESCAPE_HIGH = 0x20
 
 
 @dataclass(frozen=True)
@@ -125,3 +142,5 @@ class Program:
     msb_first: bool = False  # shift direction of the ISR and OSR
     opendrain: int = 0  # bit n set = uio[n] is open drain
     side_pin: int | None = None  # output pin index driven by side-set
+    escape_pin: int | None = None  # input pin index watched by `wait ... escape`
+    escape_addr: int = 0  # where such a wait jumps to

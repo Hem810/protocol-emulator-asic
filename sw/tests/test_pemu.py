@@ -269,3 +269,116 @@ def test_uart_tx_program():
     # Baud rate within the usual +/-2% UART tolerance at 50 MHz.
     baud = 50_000_000 / prog.clkdiv / 8
     assert abs(baud - 115200) / 115200 < 0.02
+
+
+# --- v2: what receive-side firmware needed ------------------------------------
+
+
+def test_assemble_v2_fields():
+    prog = assemble(
+        """
+        .escape uio0, out
+        top:  wait 1, ui3 escape high [2]
+              wait 0, uio3 escape low
+              peek
+              flag 3
+              jmp xney, top
+              jmp empty, top
+        out:  jmp top
+        """
+    )
+    assert (prog.escape_pin, prog.escape_addr) == (8, 6)
+    assert [isa.decode(w) for w in prog.words] == [
+        Instr(isa.OP_WAIT, 0x80 | 0x40 | 0x20 | 3, delay=2),
+        Instr(isa.OP_WAIT, 0x40 | 11),
+        Instr(isa.OP_MISC, isa.MISC_PEEK << 4),
+        Instr(isa.OP_MISC, (isa.MISC_FLAG << 4) | 3),
+        Instr(isa.OP_JMP, 0, cond=6),
+        Instr(isa.OP_JMP, 0, cond=7),
+        Instr(isa.OP_JMP, 0, cond=0),
+    ]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "wait 1, ui0 escape high",  # no .escape
+        ".escape ui0, nowhere\npull",
+        ".escape ui0, a\na: pull escape high",  # only wait can escape
+        ".escape ui0, a\na: wait 1, ui1 escape up",
+        "flag 4",
+        "peek x",
+    ],
+)
+def test_assemble_v2_errors(source):
+    with pytest.raises(AsmError):
+        assemble(source)
+
+
+def test_jmp_xney_compares_two_registers():
+    source = "pull\nmov x, osr\npull\nmov y, osr\njmp xney, differ\npin high, uo0\nhalt: jmp halt\ndiffer: pin high, uo1\njmp halt"
+    for pair, pins in ((b"\x50\x50", 0b01), (b"\x50\x51", 0b10), (b"\x00\xff", 0b10)):
+        emu = Emu(assemble(source))
+        emu.host_write(pair)
+        emu.run(10)
+        assert emu.uo_out == pins
+
+
+def test_jmp_empty_lets_a_program_carry_on_without_data():
+    emu = Emu(assemble("top: jmp empty, idle\npull\npin toggle, uo0\njmp top\nidle: pin toggle, uo1\njmp top"))
+    emu.run(6)  # nothing queued: the idle branch runs twice
+    assert emu.uo_out == 0b00  # uo1 toggled twice, uo0 not at all
+    emu.host_write(b"\x01")
+    emu.run(4)
+    assert emu.uo_out & 1 == 1 and not emu.tx_fifo
+
+
+def test_peek_leaves_the_byte_in_the_fifo():
+    emu = Emu(assemble("peek\nmov x, osr\npeek\nmov y, osr\npull\npeek\nhalt: jmp halt"))
+    emu.run(3)
+    assert emu.pc == 0, "peek stalls while the fifo is empty"
+    emu.host_write(b"\x5a\x66")
+    emu.run(6)
+    assert (emu.x, emu.y, emu.osr) == (0x5A, 0x5A, 0x66)
+    assert list(emu.tx_fifo) == [0x66]
+
+
+def test_wait_escape_jumps_when_the_escape_pin_is_at_its_level():
+    source = """
+        .escape ui1, gave_up
+        wait 1, ui0 escape high [3]
+        pin high, uo0
+        halt: jmp halt
+        gave_up: pin high, uo1
+        jmp halt
+    """
+    emu = Emu(assemble(source))
+    emu.run(5)
+    assert emu.pc == 0, "neither pin is high: the wait stalls"
+    emu.ui_in = 0b10
+    emu.run(2)  # escapes at once, without the wait's delay
+    assert emu.uo_out == 0b10
+
+    # The pin being waited for wins if both are true on the same tick.
+    emu = Emu(assemble(source))
+    emu.ui_in = 0b11
+    emu.run(6)
+    assert emu.uo_out == 0b01
+
+
+def test_wait_escape_level_low():
+    emu = Emu(assemble(".escape ui1, out\nwait 1, ui0 escape low\nhalt: jmp halt\nout: pin high, uo0\njmp halt"))
+    emu.ui_in = 0b10
+    emu.run(3)
+    assert emu.pc == 0
+    emu.ui_in = 0b00
+    emu.run(2)
+    assert emu.uo_out == 1
+
+
+def test_flag_sets_sticky_bits_for_the_host():
+    emu = Emu(assemble("flag 0\nflag 2\nhalt: jmp halt"))
+    emu.run(1)
+    assert emu.flags == 0b0001
+    emu.run(3)
+    assert emu.flags == 0b0101

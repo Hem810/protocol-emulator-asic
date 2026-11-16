@@ -1,4 +1,4 @@
-"""Assembler for ISA v1. See isa.py for the instruction set.
+"""Assembler for ISA v2. See isa.py for the instruction set.
 
 Syntax
     label:                      ; comments start with ';'
@@ -7,21 +7,27 @@ Syntax
     .order lsb|msb              ; shift direction (default lsb)
     .opendrain PIN [PIN ...]    ; uio pins where writing 1 releases the pin
     .side PIN                   ; output pin driven by `side low|high`
+    .escape PIN, label          ; input pin and address used by `wait ... escape`
 
-    jmp [cond,] label           ; cond: always xz xdec yz ydec osr
+    jmp [cond,] label           ; cond: always xz xdec yz ydec osr xney empty
     jmp pin PIN, label          ; jump if the input pin is high
     wait 0|1, PIN
+    wait 0|1, PIN escape low|high
+                                ; give up and jump to the escape address if the
+                                ; escape pin is at that level
     in PIN
     out PIN
     pull
+    peek                        ; like pull, but the byte stays in the fifo
     push
     set x|y, value              ; 0-127
     mov dst, src                ; x y isr osr
     pin low|high|float|toggle, PIN
+    flag N                      ; set flag 0-3 for the host
 
     <instruction> side low|high [n]
         Optional, on anything but jmp: also drive the side pin, then wait
-        n (0-7) extra ticks.
+        n (0-7) extra ticks. On a wait they follow the escape.
 
     PIN is a number, a .define, or ui0-ui7 / uo0-uo7 / uio0-uio7.
 
@@ -34,7 +40,8 @@ import sys
 from . import isa
 from .isa import Instr, Program
 
-MNEMONICS = {"jmp", "wait", "in", "out", "pin", "set", "mov", "pull", "push"}
+MNEMONICS = {"jmp", "wait", "in", "out", "pin", "set", "mov", "pull", "peek", "push", "flag"}
+MISC = {"pull": isa.MISC_PULL, "peek": isa.MISC_PEEK, "push": isa.MISC_PUSH}
 
 
 class AsmError(Exception):
@@ -101,11 +108,26 @@ def _directive(text: str, defines: dict, settings: dict) -> None:
             settings["opendrain"] |= 1 << (idx - 8)
     elif name == ".side":
         settings["side_pin"] = _pin(_operands(name, ops, 1)[0], defines, "out")
+    elif name == ".escape":
+        pin, label = _operands(name, ops, 2)
+        settings["escape_pin"] = _pin(pin, defines, "in")
+        settings["escape_label"] = label
     else:
         raise AsmError(f"unknown directive '{name}'")
 
 
-def _encode(mnemonic: str, ops: list[str], delay: int, side: int, labels: dict, defines: dict, size: int) -> Instr:
+def _target(label: str, labels: dict, size: int) -> int:
+    if label not in labels:
+        raise AsmError(f"unknown label '{label}'")
+    if labels[label] >= size:
+        raise AsmError(f"label '{label}' is after the last instruction")
+    return labels[label]
+
+
+def _encode(mnemonic: str, ops: list[str], delay: int, side: int, escape: int, labels: dict, defines: dict, size: int) -> Instr:
+    if escape and mnemonic != "wait":
+        raise AsmError("only wait can take an escape")
+
     if mnemonic == "jmp":
         if delay or side:
             raise AsmError("jmp cannot take a delay or a side-set")
@@ -117,17 +139,15 @@ def _encode(mnemonic: str, ops: list[str], delay: int, side: int, labels: dict, 
                 ops = ["always"] + ops
             name, target = _operands(mnemonic, ops, 2)
             cond = _lookup(name.lower(), isa.CONDS, "condition")
-        if target not in labels:
-            raise AsmError(f"unknown label '{target}'")
-        if labels[target] >= size:
-            raise AsmError(f"label '{target}' is after the last instruction")
-        return Instr(isa.OP_JMP, labels[target], cond=cond)
+        return Instr(isa.OP_JMP, _target(target, labels, size), cond=cond)
 
     if mnemonic == "wait":
         level, pin = _operands(mnemonic, ops, 2)
         if level not in ("0", "1"):
             raise AsmError("wait level must be 0 or 1")
-        op, arg = isa.OP_WAIT, (int(level) << 7) | _pin(pin, defines, "in")
+        op, arg = isa.OP_WAIT, (isa.WAIT_LEVEL if level == "1" else 0) | _pin(pin, defines, "in")
+        if escape:
+            arg |= isa.WAIT_ESCAPE | (isa.WAIT_ESCAPE_HIGH if escape == 2 else 0)
     elif mnemonic == "in":
         op, arg = isa.OP_IN, _pin(_operands(mnemonic, ops, 1)[0], defines, "in")
     elif mnemonic == "out":
@@ -147,17 +167,22 @@ def _encode(mnemonic: str, ops: list[str], delay: int, side: int, labels: dict, 
     elif mnemonic == "mov":
         dst, src = (_lookup(r.lower(), isa.REGS, "register") for r in _operands(mnemonic, ops, 2))
         op, arg = isa.OP_MISC, (isa.MISC_MOV << 4) | (dst << 2) | src
-    else:  # pull, push
+    elif mnemonic == "flag":
+        number = _num(_operands(mnemonic, ops, 1)[0], defines)
+        if not 0 <= number < isa.NUM_FLAGS:
+            raise AsmError(f"flag {number} out of range 0-{isa.NUM_FLAGS - 1}")
+        op, arg = isa.OP_MISC, (isa.MISC_FLAG << 4) | number
+    else:  # pull, peek, push
         _operands(mnemonic, ops, 0)
-        op, arg = isa.OP_MISC, (isa.MISC_PULL if mnemonic == "pull" else isa.MISC_PUSH) << 4
+        op, arg = isa.OP_MISC, MISC[mnemonic] << 4
     return Instr(op, arg, delay=delay, side=side)
 
 
 def assemble(source: str) -> Program:
     defines: dict[str, str] = {}
     labels: dict[str, int] = {}
-    lines: list[tuple[int, str, list[str], int, int]] = []  # line number, mnemonic, operands, delay, side
-    settings = {"clkdiv": 1, "msb_first": False, "opendrain": 0, "side_pin": None}
+    lines: list[tuple] = []  # line number, mnemonic, operands, delay, side, escape
+    settings = {"clkdiv": 1, "msb_first": False, "opendrain": 0, "side_pin": None, "escape_pin": None, "escape_label": None}
 
     for lineno, raw in enumerate(source.splitlines(), 1):
         text = raw.split(";", 1)[0].strip()
@@ -173,37 +198,58 @@ def assemble(source: str) -> Program:
                 _directive(text, defines, settings)
                 continue
 
-            delay = side = 0
+            delay = side = escape = 0
             if m := re.search(r"\[\s*(\w+)\s*\]$", text):
                 delay = _num(m.group(1), defines)
                 if not 0 <= delay <= isa.MAX_DELAY:
                     raise AsmError(f"delay {delay} out of range 0-{isa.MAX_DELAY}")
                 text = text[: m.start()].strip()
             if m := re.search(r"\bside\s+(\w+)$", text):
-                side = 1 + _lookup(m.group(1).lower(), isa.SIDES, "side level")
+                side = 1 + _lookup(m.group(1).lower(), isa.LEVELS, "side level")
+                text = text[: m.start()].strip()
+            if m := re.search(r"\bescape\s+(\w+)$", text):
+                escape = 1 + _lookup(m.group(1).lower(), isa.LEVELS, "escape level")
                 text = text[: m.start()].strip()
 
             mnemonic, *ops = re.split(r"[,\s]+", text)
             mnemonic = mnemonic.lower()
             if mnemonic not in MNEMONICS:
                 raise AsmError(f"unknown instruction '{mnemonic}'")
-            lines.append((lineno, mnemonic, ops, delay, side))
+            lines.append((lineno, mnemonic, ops, delay, side, escape))
         except AsmError as e:
             raise AsmError(f"line {lineno}: {e}") from None
 
-    if len(lines) > isa.PROG_SIZE:
-        raise AsmError(f"program has {len(lines)} instructions, the limit is {isa.PROG_SIZE}")
+    size = len(lines)
+    if size > isa.PROG_SIZE:
+        raise AsmError(f"program has {size} instructions, the limit is {isa.PROG_SIZE}")
+
+    escape_addr = 0
+    if settings["escape_label"] is not None:
+        try:
+            escape_addr = _target(settings["escape_label"], labels, size)
+        except AsmError as e:
+            raise AsmError(f".escape: {e}") from None
 
     words = []
-    for lineno, mnemonic, ops, delay, side in lines:
+    for lineno, mnemonic, ops, delay, side, escape in lines:
         try:
             if side and settings["side_pin"] is None:
                 raise AsmError("side-set used, but the program has no .side pin")
-            words.append(isa.encode(_encode(mnemonic, ops, delay, side, labels, defines, len(lines))))
+            if escape and settings["escape_pin"] is None:
+                raise AsmError("escape used, but the program has no .escape pin")
+            words.append(isa.encode(_encode(mnemonic, ops, delay, side, escape, labels, defines, size)))
         except AsmError as e:
             raise AsmError(f"line {lineno}: {e}") from None
 
-    return Program(words=words, **settings)
+    return Program(
+        words=words,
+        clkdiv=settings["clkdiv"],
+        msb_first=settings["msb_first"],
+        opendrain=settings["opendrain"],
+        side_pin=settings["side_pin"],
+        escape_pin=settings["escape_pin"],
+        escape_addr=escape_addr,
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -219,6 +265,7 @@ def main(argv: list[str]) -> int:
     print(
         f"; clkdiv={prog.clkdiv} order={'msb' if prog.msb_first else 'lsb'}"
         f" opendrain=0x{prog.opendrain:02x} side_pin={prog.side_pin}"
+        f" escape_pin={prog.escape_pin} escape_addr={prog.escape_addr}"
     )
     for addr, word in enumerate(prog.words):
         print(f"{addr:02x}: {word:04x}")

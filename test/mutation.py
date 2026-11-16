@@ -6,7 +6,9 @@ mutants are run against the bus-model tests in sw/tests, host-interface mutants
 against the end-to-end tests in test/, and engine mutants against the lockstep
 tests in test/engine. A mutant that survives is a gap in the tests.
 
-Run with `make mutation`. Files are restored after every mutant.
+Run with `make mutation`, or name the groups to run:
+`python test/mutation.py firmware host engine`. Files are restored after every
+mutant.
 """
 
 import os
@@ -30,8 +32,22 @@ RTL = [
      "xdec does not decrement on fall-through"),
     ("pemu_engine.v", "if (cond == 5'd5) osr <= osr_shifted;", "",
      "jmp osr does not consume its bit"),
-    ("pemu_engine.v", "delay <= is_jmp ? 3'd0 : dly;", "delay <= dly;",
+    ("pemu_engine.v", "delay <= (is_jmp || escape) ? 3'd0 : dly;", "delay <= escape ? 3'd0 : dly;",
      "jmp treats condition bits as a delay"),
+    ("pemu_engine.v", "delay <= (is_jmp || escape) ? 3'd0 : dly;", "delay <= is_jmp ? 3'd0 : dly;",
+     "an escape keeps the wait's delay"),
+    ("pemu_engine.v", "                              escape ? cfg_esc_addr :\n", "",
+     "an escape falls through instead of jumping"),
+    ("pemu_engine.v", "waiting && arg[6] && (level[cfg_esc_pin] == arg[5]);", "waiting && arg[6] && level[cfg_esc_pin];",
+     "escape ignores the level it was given"),
+    ("pemu_engine.v", "4'd6:    taken = (x != y);", "4'd6:    taken = (x == y);", "xney is inverted"),
+    ("pemu_engine.v", "4'd7:    taken = !tx_valid;", "4'd7:    taken = tx_valid;", "empty is inverted"),
+    ("pemu_engine.v", "if (is_pull || is_peek) osr <= tx_data;", "if (is_pull) osr <= tx_data;",
+     "peek does not load the OSR"),
+    ("pemu_engine.v", "assign tx_pop  = done && is_pull;", "assign tx_pop  = done && (is_pull || is_peek);",
+     "peek removes the byte from the FIFO"),
+    ("pemu_engine.v", "(done && is_flag) ? (4'd1 << arg[1:0]) : 4'd0;", "(done && is_flag) ? 4'd1 : 4'd0;",
+     "flag always sets flag 0"),
     ("pemu_engine.v", "(pc == cfg_last) ? {ADDR_W{1'b0}} : pc + 1'b1", "pc + 1'b1",
      "pc does not wrap after the last instruction"),
     ("pemu_engine.v", "{(uio_oe & uio_out) | (~uio_oe & uio_in), ui_in}", "{uio_in, ui_in}",
@@ -59,8 +75,16 @@ RTL = [
 ]
 
 HOST = [
-    ("pemu_host.v", "wire [7:0] status = {run, rx_level, 1'b0, tx_level};",
-     "wire [7:0] status = {run, tx_level, 1'b0, rx_level};", "STATUS has the FIFO levels swapped"),
+    ("pemu_host.v", "wire [7:0] status = {run, rx_level, |flags, tx_level};",
+     "wire [7:0] status = {run, tx_level, |flags, rx_level};", "STATUS has the FIFO levels swapped"),
+    ("pemu_host.v", "wire [7:0] status = {run, rx_level, |flags, tx_level};",
+     "wire [7:0] status = {run, rx_level, 1'b0, tx_level};", "STATUS does not show that a flag is set"),
+    ("pemu_host.v", "assign flags_clear = (wr && (addr == REG_FLAGS)) ? byte_in[3:0] : 4'd0;",
+     "assign flags_clear = 4'd0;", "flags cannot be cleared one by one"),
+    ("pemu_core.v", "if (!rst_n || fifo_clear) flags <= 4'd0;", "if (!rst_n) flags <= 4'd0;",
+     "CTRL clear leaves the flags set"),
+    ("pemu_host.v", "REG_ESC_ADDR: if (!run) cfg_esc_addr <= byte_in[ADDR_W-1:0];", "REG_ESC_ADDR: ;",
+     "the escape address is never set"),
     ("pemu_host.v", "      if (xfer_start) sh_out <= status;\n", "", "no STATUS during the command byte"),
     ("pemu_host.v", "      if (sck_fall) begin\n        if (bit_cnt == 3'd0) begin",
      "      if (sck_rise) begin\n        if (bit_cnt == 3'd0) begin", "MISO changes on the rising edge"),
@@ -87,6 +111,36 @@ HOST = [
 ]
 
 FIRMWARE = [
+    ("uart_rx.s", "set x, 7        [6]", "set x, 7        [2]", "samples each bit too early"),
+    ("uart_rx.s", "in RX           [6]", "in RX           [5]", "samples every 7 ticks"),
+    ("uart_rx.s", "jmp pin RX, good        ; the stop bit must be high", "jmp good", "ignores framing errors"),
+    ("uart_rx.s", "jmp pin RX, start       ; high again already: noise, not a start bit", "mov x, x",
+     "takes a glitch for a start bit"),
+    ("uart_rx.s", "        flag 0                  ; framing error: tell the host and drop the byte\n", "",
+     "no flag on a framing error"),
+    ("spi_target.s", ".order msb\n", "", "LSB first on the wire"),
+    ("spi_target.s", "wait 1, SCK escape high ; rising edge", "wait 1, SCK             ; rising edge",
+     "does not notice CS rising"),
+    ("spi_target.s", "peek                    ; the byte to send stays queued for now", "pull",
+     "a byte that is cut short is lost"),
+    ("spi_target.s", "desel:  pin float, MISO", "desel:  mov x, x", "MISO stays driven when not selected"),
+    ("spi_target.s", "        jmp empty, none\n", "", "stalls when nothing is queued"),
+    ("spi_target.s", "        flag 0                  ; nothing was queued for it\n", "",
+     "no flag when it had nothing to send"),
+    ("i2c_target.s", "        jmp xney, idle          ; not ours: wait for the next START\n", "",
+     "answers every address"),
+    ("i2c_target.s", "        mov isr, x              ; clear, so only the address ends up in it\n", "",
+     "stale bits get into the address"),
+    ("i2c_target.s", "ack:    pin low, SDA      [7]", "ack:    pin low, SDA", "ACK set up too late"),
+    ("i2c_target.s", "wait 0, SCL escape high ; SDA rising while SCL is high is a STOP", "wait 0, SCL",
+     "misses a STOP"),
+    ("i2c_target.s", "        jmp addr                ; it fell: repeated START", "        jmp idle",
+     "misses a repeated START"),
+    ("i2c_target.s", "        pin low, SCL            ; hold the clock until the host has room\n", "",
+     "does not stretch when the host is slow to read"),
+    ("i2c_target.s", "rbyte:  pin low, SCL            ; hold the clock until the host has given us a byte",
+     "rbyte:  mov x, x", "does not stretch when the host is slow to write"),
+    ("i2c_target.s", "jmp pin SDA, idle       ; NACK: it wants no more", "mov x, x", "keeps sending after a NACK"),
     ("i2c_controller.s", "wait 1, SCL     side high [3]   ; SCL high, once any stretching ends",
      "wait 1, SCL     side high [1]", "SCL high too short"),
     ("i2c_controller.s", "wait 1, SCL     side high [3]   ; SCL high, once any stretching ends",
@@ -157,12 +211,19 @@ def run_group(name: str, directory: Path, mutants: list, tests_pass) -> int:
     return survivors
 
 
-def main() -> int:
-    survivors = run_group("firmware", ROOT / "sw" / "programs", FIRMWARE, firmware_tests_pass)
-    survivors += run_group("host interface", ROOT / "src", HOST, host_tests_pass)
-    survivors += run_group("engine", ROOT / "src", RTL, rtl_tests_pass)
-    return 1 if survivors else 0
+GROUPS = {
+    "firmware": ("firmware", ROOT / "sw" / "programs", FIRMWARE, firmware_tests_pass),
+    "host": ("host interface", ROOT / "src", HOST, host_tests_pass),
+    "engine": ("engine", ROOT / "src", RTL, rtl_tests_pass),
+}
+
+
+def main(names: list[str]) -> int:
+    unknown = [name for name in names if name not in GROUPS]
+    if unknown:
+        sys.exit(f"unknown group {unknown[0]!r}; the groups are: {', '.join(GROUPS)}")
+    return 1 if sum(run_group(*GROUPS[name]) for name in names or GROUPS) else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

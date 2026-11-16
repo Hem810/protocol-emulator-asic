@@ -1,13 +1,19 @@
-# Instruction set notes: from v0 to v1
+# Instruction set notes: from v0 to v2
 
 The instruction set is being designed by writing real protocols against the emulator and fixing
-what gets in the way. v0 was a small PIO-like strawman. UART, SPI and I2C were written for it,
-the problems were listed, and v1 (`sw/pemu/isa.py`) is the answer to that list.
+what gets in the way. Each round leaves the instruction set alone while the programs are
+written, so the gaps show, and then fixes what was found:
 
-Every v1 feature is used by at least one of the three programs. Ideas that no program needed
-were left out, and are listed below with the reason.
+- **v0** was a small PIO-like strawman. A UART transmitter, an SPI controller and an I2C
+  controller were written for it.
+- **v1** answered what those three found. A UART receiver, an SPI target and an I2C target
+  were then written for v1.
+- **v2** (`sw/pemu/isa.py`) answers what those found.
 
-## Before and after
+Every feature is used by at least one program. Ideas that no program needed were left out, and
+are listed below with the reason.
+
+## v0 to v1: before and after
 
 The same three protocols, tested against the same bus models (`sw/tests/bus_models.py`).
 
@@ -25,7 +31,7 @@ The same three protocols, tested against the same bus models (`sw/tests/bus_mode
 | Host bit-reverses every SPI and I2C byte | yes | no |
 | I2C fast mode | claimed, not tested | tested at 385 kHz |
 
-## What changed, and why
+## v0 to v1: what changed, and why
 
 ### 1. Shift direction is a program setting
 
@@ -88,12 +94,13 @@ been written, so treat it as untested.
 
 *Change:* 7-bit immediate. Larger counts come from the host through `mov`.
 
-## Left out, and why
+## Left out of v1, and why
 
 - **Call and return.** Proposed for v0 because the I2C clock pulse could not be shared. With
   side-set the pulse is 3 instructions, so sharing it would save nothing.
 - **`jmp` on TX FIFO empty.** Proposed for SPI framing. A length byte from the host does the job
-  without a race between the host filling the FIFO and the engine draining it.
+  without a race between the host filling the FIFO and the engine draining it. (The SPI target
+  later showed a real need for it, and v2 has it.)
 - **Automatic pull and push.** Would remove the loop `jmp` and take SPI from 4 ticks per bit to
   2. It needs shift counters and thresholds; worth revisiting if a faster protocol needs it.
 
@@ -105,22 +112,91 @@ been written, so treat it as untested.
   one tick on its `jmp`.
 - **One side pin per program.**
 
+## v1 to v2: the receive side
+
+Every v1 program drove its own clock. The next three sample a line or follow someone else's
+clock. They were written for v1 first, then v2 was defined and they were rewritten.
+
+| | v1 | v2 |
+| --- | --- | --- |
+| `uart_rx.s` instructions | 10 | 11 |
+| UART framing error | byte dropped silently | byte dropped, flag raised for the host |
+| `spi_target.s` instructions | 19 | 20 |
+| SPI target: fastest steady clock, in ticks per SCK phase | 11 | 6 |
+| ...at one clock per tick and 50 MHz | 2.3 MHz | 4.2 MHz |
+| ...if the controller pauses between bytes | 5 ticks, 5 MHz | 3 ticks, 8.3 MHz |
+| SPI target with nothing to send | stops answering | sends zeros, raises a flag |
+| `i2c_target.s` instructions | 42, receive only | 53, receive and send |
+| I2C address check | 8 instructions, up to 16 us of clock stretching | 1 instruction, at once |
+| Program memory on the chip | 32 | 64 |
+
+The UART receiver needed nothing new in v1: it tolerates a sender that is 4% slow to 2% fast
+with bytes back to back, rejects glitches and drops bytes with a bad stop bit.
+
+### A. A wait can give up
+
+*Problem:* a program could only wait on one pin. An SPI target waits for a clock edge but must
+also notice CS rising; an I2C target waits for SCL to fall but must also notice SDA changing
+(a STOP or repeated START). Both polled two pins in `jmp pin` loops, which is slow and long.
+
+*Change:* `.escape PIN, label` names one pin and one address. `wait 0, SCK escape high` waits
+as before, but if the escape pin is at the level given it jumps to that address instead. The
+pin being waited for wins if both happen on the same tick.
+
+### B. Sending without blocking
+
+*Problem:* `pull` can only block. The SPI target had to fetch the next byte before it knew
+whether the controller wanted one, could not see CS while blocked, and lost the byte if the
+transaction ended there.
+
+*Changes:*
+
+- `jmp empty, label` jumps if the TX FIFO is empty, so a program can carry on without data.
+- `peek` loads the next byte like `pull` but leaves it in the FIFO. The SPI target peeks at
+  the byte, sends it, and only then removes it with `pull`. A byte that is cut short stays
+  queued and is sent again.
+
+### C. Compare
+
+*Problem:* the I2C target checked its address by counting X and Y down together.
+
+*Change:* `jmp xney, label` jumps if X and Y differ.
+
+### D. More program memory
+
+*Problem:* the I2C target did not fit in 32 instructions.
+
+*Change:* the chip holds 64. The complete target, which also answers reads, is 53.
+
+### E. Flags
+
+*Problem:* a program could not tell the host that something went wrong.
+
+*Change:* `flag N` sets one of four sticky flags. The host sees "a flag is set" in the status
+byte of every transaction, reads which in `FLAGS`, and clears them there.
+
+### What v2 costs
+
+- The host interface has three more registers (escape pin, escape address, flags), and the
+  settings and program are still loaded in one transaction.
+- The rough Yosys estimate for the chip went from about 3,100 cells to about 4,900. Most of
+  that is the second 32 instructions of memory.
+
 ## Still open
 
 - Program memory depth, and whether it is built from flip-flops or an SRAM macro. The RTL
-  uses 32 instructions of flip-flops. A rough Yosys estimate of the core (engine, FIFOs and
+  uses 64 instructions of flip-flops. A rough Yosys estimate of the v2 core (engine, FIFOs and
   program memory, in generic gates) at each depth:
 
   | Instructions | Cells |
   | --- | --- |
-  | 32 | 2,800 |
-  | 64 | 4,200 |
-  | 128 | 7,800 |
-  | 256 | 14,700 |
+  | 32 | 3,000 |
+  | 64 | 4,300 |
+  | 128 | 7,600 |
 
-  The whole chip at 32 instructions is about 3,100 cells, against a budget of roughly 32,000
-  for 8x4 tiles. Flip-flop memory dominates as it grows: 256 instructions would take nearly
-  half the chip, which is the case for an SRAM macro.
+  The whole chip at 64 instructions is about 4,900 cells, against a budget of roughly 32,000
+  for 8x4 tiles. Flip-flop memory dominates as it grows, which is the case for an SRAM macro
+  beyond this.
 - What to spend the spare area on: more program memory, more engines, or helper units.
 - Opcode 7 and most of the `misc` sub-opcodes are free. Candidates: CRC and clock-recovery
   helpers for USB and Ethernet.
@@ -138,6 +214,8 @@ been written, so treat it as untested.
 - **The host interface is an SPI target** on `ui[5..7]` and `uo[7]` (`src/pemu_host.v`, described
   in `docs/info.md`). Output 7 is therefore not available to programs, and the assembler
   rejects it.
+- **The flags live beside the FIFOs**, not in the engine. A flag that the program sets on the
+  same clock the host clears it stays set.
 
 ## Things the RTL must match
 
@@ -150,3 +228,5 @@ been written, so treat it as untested.
 - Reading a `uio` pin that the engine is driving returns the driven level, not the pad.
 - `jmp xdec` and `jmp ydec` decrement even when the jump is not taken, so the register reads
   `0xFF` after a loop.
+- A `wait` whose pin is at its level completes, even if the escape pin is at its level too.
+  A `wait` that escapes skips its delay.

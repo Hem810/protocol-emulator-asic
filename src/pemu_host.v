@@ -10,20 +10,24 @@
  *             PROG_DATA and above stay put, so they take a stream of bytes.
  * While the command byte is clocked in, STATUS is clocked out.
  *
- *   0  CTRL       bit 0 = run, bit 1 = empty both FIFOs (write only)
+ *   0  CTRL       bit 0 = run, bit 1 = empty both FIFOs and clear the flags
+ *                 (write only)
  *   1  STATUS     read only: bit 7 = run, bits 6:4 = RX FIFO level,
- *                 bits 2:0 = TX FIFO level
+ *                 bit 3 = a flag is set, bits 2:0 = TX FIFO level
  *   2  CLKDIV_L   clocks per tick, minus one
  *   3  CLKDIV_H
  *   4  PINCFG     bit 4 = shift MSB first, bits 3:0 = side pin
  *   5  OPENDRAIN  bit n = uio[n] is open drain
- *   6  LAST       address of the program's last instruction
- *   7  PROG_ADDR  where the next PROG_DATA word goes
- *   8  PROG_DATA  write only: instructions, high byte then low byte
- *   9  FIFO       write: a byte for the TX FIFO; read: a byte from the RX FIFO
+ *   6  ESC_PIN    bits 3:0 = escape pin
+ *   7  ESC_ADDR   escape address
+ *   8  LAST       address of the program's last instruction
+ *   9  PROG_ADDR  where the next PROG_DATA word goes
+ *  10  PROG_DATA  write only: instructions, high byte then low byte
+ *  11  FIFO       write: a byte for the TX FIFO; read: a byte from the RX FIFO
+ *  12  FLAGS      bits 3:0 = the program's flags; writing 1 to a bit clears it
  *  15  ID         read only: 0x50
  *
- * Registers 2 to 8 can only be written while run is 0. A write to a full TX
+ * Registers 2 to 10 can only be written while run is 0. A write to a full TX
  * FIFO is dropped; a read from an empty RX FIFO returns 0. Read STATUS first.
  *
  * Everything runs on clk: SCK is sampled, so each SCK phase must last at
@@ -35,7 +39,7 @@
 `default_nettype none
 
 module pemu_host #(
-    parameter ADDR_W = 5
+    parameter ADDR_W = 6
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -52,6 +56,8 @@ module pemu_host #(
     output reg               cfg_msb_first,
     output reg  [       7:0] cfg_opendrain,
     output reg  [       3:0] cfg_side_pin,
+    output reg  [       3:0] cfg_esc_pin,
+    output reg  [ADDR_W-1:0] cfg_esc_addr,
     output reg  [ADDR_W-1:0] cfg_last,
     output wire              prog_we,
     output reg  [ADDR_W-1:0] prog_addr,
@@ -62,12 +68,15 @@ module pemu_host #(
     input  wire [       2:0] tx_level,
     output wire              rx_rd,
     input  wire [       7:0] rx_rdata,
-    input  wire [       2:0] rx_level
+    input  wire [       2:0] rx_level,
+    input  wire [       3:0] flags,
+    output wire [       3:0] flags_clear
 );
 
   localparam [3:0] REG_CTRL = 4'd0, REG_STATUS = 4'd1, REG_CLKDIV_L = 4'd2, REG_CLKDIV_H = 4'd3;
-  localparam [3:0] REG_PINCFG = 4'd4, REG_OPENDRAIN = 4'd5, REG_LAST = 4'd6, REG_PROG_ADDR = 4'd7;
-  localparam [3:0] REG_PROG_DATA = 4'd8, REG_FIFO = 4'd9, REG_ID = 4'd15;
+  localparam [3:0] REG_PINCFG = 4'd4, REG_OPENDRAIN = 4'd5, REG_ESC_PIN = 4'd6, REG_ESC_ADDR = 4'd7;
+  localparam [3:0] REG_LAST = 4'd8, REG_PROG_ADDR = 4'd9, REG_PROG_DATA = 4'd10, REG_FIFO = 4'd11;
+  localparam [3:0] REG_FLAGS = 4'd12, REG_ID = 4'd15;
   localparam [7:0] ID = 8'h50;
 
   // ---- SPI edges ---------------------------------------------------------
@@ -105,7 +114,7 @@ module pemu_host #(
   wire       data_done = byte_done && have_cmd;
   wire       wr        = data_done && !is_read;
 
-  wire [7:0] status = {run, rx_level, 1'b0, tx_level};
+  wire [7:0] status = {run, rx_level, |flags, tx_level};
   wire       rx_has_data = (rx_level != 3'd0);
 
   reg [7:0] rdata;
@@ -117,9 +126,12 @@ module pemu_host #(
       REG_CLKDIV_H:  rdata = cfg_clkdiv[15:8];
       REG_PINCFG:    rdata = {3'd0, cfg_msb_first, cfg_side_pin};
       REG_OPENDRAIN: rdata = cfg_opendrain;
+      REG_ESC_PIN:   rdata = {4'd0, cfg_esc_pin};
+      REG_ESC_ADDR:  rdata = {{(8 - ADDR_W) {1'b0}}, cfg_esc_addr};
       REG_LAST:      rdata = {{(8 - ADDR_W) {1'b0}}, cfg_last};
       REG_PROG_ADDR: rdata = {{(8 - ADDR_W) {1'b0}}, prog_addr};
       REG_FIFO:      rdata = rx_has_data ? rx_rdata : 8'h00;
+      REG_FLAGS:     rdata = {4'd0, flags};
       REG_ID:        rdata = ID;
       default:       rdata = 8'h00;
     endcase
@@ -132,6 +144,7 @@ module pemu_host #(
   assign prog_wdata = {prog_hi, byte_in};
   assign tx_wr      = wr && (addr == REG_FIFO);
   assign tx_wdata   = byte_in;
+  assign flags_clear = (wr && (addr == REG_FLAGS)) ? byte_in[3:0] : 4'd0;
   // Only take a byte out of the RX FIFO once the host has clocked all of it
   // out, and only if it was there when the host started on it.
   assign rx_rd      = data_done && is_read && (addr == REG_FIFO) && rd_valid;
@@ -143,6 +156,8 @@ module pemu_host #(
       cfg_msb_first <= 1'b0;
       cfg_opendrain <= 8'd0;
       cfg_side_pin  <= 4'd0;
+      cfg_esc_pin   <= 4'd0;
+      cfg_esc_addr  <= {ADDR_W{1'b0}};
       cfg_last      <= {ADDR_W{1'b0}};
       prog_addr     <= {ADDR_W{1'b0}};
       bit_cnt       <= 3'd0;
@@ -199,6 +214,8 @@ module pemu_host #(
             cfg_side_pin  <= byte_in[3:0];
           end
           REG_OPENDRAIN: if (!run) cfg_opendrain <= byte_in;
+          REG_ESC_PIN: if (!run) cfg_esc_pin <= byte_in[3:0];
+          REG_ESC_ADDR: if (!run) cfg_esc_addr <= byte_in[ADDR_W-1:0];
           REG_LAST: if (!run) cfg_last <= byte_in[ADDR_W-1:0];
           REG_PROG_ADDR: if (!run) prog_addr <= byte_in[ADDR_W-1:0];
           REG_PROG_DATA: begin

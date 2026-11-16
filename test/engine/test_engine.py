@@ -22,21 +22,21 @@ from cocotb.triggers import ClockCycles, FallingEdge
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
-from bus_models import I2cTarget, SpiTarget, uio_drive  # noqa: E402
+from bus_models import I2cTarget, SpiTarget, spi_controller_steps, uart_line, uio_drive  # noqa: E402
 from pemu import isa  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
 from pemu.isa import Instr, Program  # noqa: E402
 from test_i2c import ADDR, REGISTER_READ  # noqa: E402
 
-PROG_SIZE = 32  # 2**ADDR_W in tb_core.v
-STALLERS = ("wait", "pull", "push")
+PROG_SIZE = 64  # 2**ADDR_W in tb_core.v
+STALLERS = ("wait", "pull", "peek", "push")
 
 
 def describe(ins: Instr) -> str:
     """Name of an instruction for the coverage counters."""
     if ins.op == isa.OP_MISC:
-        return ["pull", "push", "mov"][ins.arg >> 4]
+        return ["pull", "push", "mov", "peek", "flag"][ins.arg >> 4]
     if ins.op == isa.OP_PIN:
         return "pin " + isa.PIN_ACTIONS[ins.arg >> 6]
     return ["jmp", "wait", "in", "out", "pin", "set"][ins.op]
@@ -70,6 +70,9 @@ class Lockstep:
         dut.cfg_msb_first.value = int(prog.msb_first)
         dut.cfg_opendrain.value = prog.opendrain
         dut.cfg_side_pin.value = prog.side_pin or 0
+        dut.cfg_esc_pin.value = prog.escape_pin or 0
+        dut.cfg_esc_addr.value = prog.escape_addr
+        dut.flags_clear.value = 0
         dut.cfg_last.value = len(prog.words) - 1
         await ClockCycles(dut.clk, 2, FallingEdge)
         dut.rst_n.value = 1
@@ -85,7 +88,7 @@ class Lockstep:
     def send(self, data: bytes) -> None:
         self.to_send.extend(data)
 
-    async def tick(self, ui: int = 0, uio: int = 0, pop: bool = True, careless: bool = False) -> None:
+    async def tick(self, ui: int = 0, uio: int = 0, pop: bool = True, careless: bool = False, clear_flags: int = 0) -> None:
         """Advance both by one tick, then compare them.
 
         The host writes at most one byte and reads at most one byte per tick,
@@ -94,6 +97,9 @@ class Lockstep:
 
         A careless host also writes when the TX FIFO is full and reads when the
         RX FIFO is empty. Both must be ignored.
+
+        `clear_flags` is a mask of flags the host clears on this tick. A flag
+        the program sets on the same tick stays set.
         """
         dut, emu = self.dut, self.emu
         full = len(emu.tx_fifo) >= emu.fifo_depth
@@ -107,12 +113,14 @@ class Lockstep:
 
         executing = isa.decode(prog_word(emu)) if emu.delay == 0 else None
         pc_before = emu.pc
+        emu.flags &= ~clear_flags
         emu.tick()
         if executing is not None:
             self._cover(executing, pc_before)
 
         if self.prog.clkdiv > 1:
             await ClockCycles(dut.clk, self.prog.clkdiv - 1, FallingEdge)
+        dut.flags_clear.value = clear_flags
         if push:
             dut.tx_wdata.value = self.to_send[0]
             dut.tx_wr.value = 1
@@ -129,6 +137,7 @@ class Lockstep:
         await FallingEdge(dut.clk)  # the tick's rising edge is in here
         dut.tx_wr.value = 0
         dut.rx_rd.value = 0
+        dut.flags_clear.value = 0
         if push:
             emu.tx_fifo.append(self.to_send.popleft())
         if pop:
@@ -154,6 +163,7 @@ class Lockstep:
             "uio_oe": emu.uio_oe,
             "tx fifo level": len(emu.tx_fifo),
             "rx fifo level": len(emu.rx_fifo),
+            "flags": emu.flags,
         }
         signals = {
             "pc": eng.pc,
@@ -167,6 +177,7 @@ class Lockstep:
             "uio_oe": dut.uio_oe,
             "tx fifo level": dut.tx_level,
             "rx fifo level": dut.rx_level,
+            "flags": dut.flags,
         }
         actual = {name: str(sig.value) for name, sig in signals.items()}
         wrong = [
@@ -186,13 +197,15 @@ class Lockstep:
         stalled = name in STALLERS and size > 1 and emu.pc == pc_before
         if stalled:
             cover[name + " stalled"] += 1
+        if name == "wait" and emu._escaped:
+            cover["wait escaped"] += 1
         if ins.op == isa.OP_JMP:
             cond = "pin" if ins.cond & isa.COND_PIN else isa.CONDS[ins.cond]
             if ins.arg != (pc_before + 1) % size:  # otherwise taken and not taken look alike
                 cover[f"jmp {cond} {'taken' if emu.pc == ins.arg else 'not taken'}"] += 1
             return
         if ins.side:
-            cover["side " + isa.SIDES[ins.side - 1] + (" while stalled" if stalled else "")] += 1
+            cover["side " + isa.LEVELS[ins.side - 1] + (" while stalled" if stalled else "")] += 1
         if ins.op in (isa.OP_OUT, isa.OP_PIN):
             pin = ins.arg & 0xF
             if pin >= 8 and (self.prog.opendrain >> (pin - 8)) & 1:
@@ -296,13 +309,17 @@ async def test_i2c_controller(dut, clkdiv):
 
 # Everything the random programs must have exercised for the test to count.
 REQUIRED = (
-    ["jmp", "wait", "in", "out", "set", "pull", "push", "mov"]
+    ["jmp", "wait", "in", "out", "set", "pull", "push", "mov", "peek", "flag", "wait escaped"]
     + ["pin " + action for action in isa.PIN_ACTIONS]
     + [name + " stalled" for name in STALLERS]
     + ["jmp always taken"]
-    + [f"jmp {cond} {way}" for cond in ("xz", "xdec", "yz", "ydec", "osr", "pin") for way in ("taken", "not taken")]
+    + [
+        f"jmp {cond} {way}"
+        for cond in ("xz", "xdec", "yz", "ydec", "osr", "xney", "empty", "pin")
+        for way in ("taken", "not taken")
+    ]
     + ["side low", "side high", "side low while stalled", "side high while stalled", "open-drain write"]
-    + ["write while full", "read while empty"]
+    + ["write while full", "read while empty", "flag cleared by the host"]
 )
 
 
@@ -321,7 +338,8 @@ def random_program(rng: random.Random) -> Program:
         else:
             arg = rng.randrange(256)
             if op == isa.OP_MISC:
-                arg = (rng.choice([isa.MISC_PULL, isa.MISC_PUSH, isa.MISC_MOV]) << 4) | rng.randrange(16)
+                sub = rng.choice([isa.MISC_PULL, isa.MISC_PUSH, isa.MISC_MOV, isa.MISC_PEEK, isa.MISC_FLAG])
+                arg = (sub << 4) | rng.randrange(16)
             ins = Instr(op, arg, delay=rng.choice([0, 0, 0, 1, 2, 7]), side=rng.randrange(3))
         words.append(isa.encode(ins))
     return Program(
@@ -330,6 +348,8 @@ def random_program(rng: random.Random) -> Program:
         msb_first=rng.random() < 0.5,
         opendrain=rng.randrange(256),
         side_pin=rng.randrange(16),
+        escape_pin=rng.randrange(16),
+        escape_addr=rng.randrange(size),
     )
 
 
@@ -347,7 +367,7 @@ async def test_random_programs(dut):
         await ls.reset_and_load()
         # Each program gets its own kind of host and pins: eager or slow to
         # write, eager or slow to read, pins that change often or rarely.
-        write_rate = rng.choice([0.05, 0.4, 1.0])
+        write_rate = rng.choice([0.0, 0.05, 0.4, 1.0])
         read_rate = rng.choice([0.02, 0.5, 1.0])
         pin_rate = rng.choice([0.1, 1.0])
         careless_rate = rng.choice([0.0, 0.0, 0.3])
@@ -357,7 +377,12 @@ async def test_random_programs(dut):
                 ls.send(bytes([rng.choice([0x00, 0xFF, rng.randrange(256)])]))
             if rng.random() < pin_rate:
                 ui, uio = rng.randrange(256), rng.randrange(256)
-            await ls.tick(ui=ui, uio=uio, pop=rng.random() < read_rate, careless=rng.random() < careless_rate)
+            clear = rng.randrange(16) if rng.random() < 0.05 else 0
+            if clear & ls.emu.flags:
+                coverage["flag cleared by the host"] += 1
+            await ls.tick(
+                ui=ui, uio=uio, pop=rng.random() < read_rate, careless=rng.random() < careless_rate, clear_flags=clear
+            )
         ticks += ls.ticks
 
     dut._log.info("%d random programs, %d ticks compared", count, ticks)
@@ -365,3 +390,62 @@ async def test_random_programs(dut):
         dut._log.info("  %-28s %6d", name, coverage[name])
     missing = [name for name in REQUIRED if coverage[name] < 50]
     assert not missing, f"the random programs never exercised: {missing}"
+
+
+# --- receive-side firmware ---------------------------------------------------
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_uart_rx(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("uart_rx.s", clkdiv), label="uart_rx")
+    await ls.reset_and_load()
+    message = b"Hi\x00\xff\x55"
+    for level in uart_line(message, start=20.5, gap=3.3):
+        await ls.tick(ui=level << 3)
+    assert bytes(ls.received) == message
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 3])
+async def test_spi_target(dut, clkdiv):
+    cs_bit, mosi_bit, miso_bit, sck_bit = 0, 1, 2, 3
+    start_clock(dut)
+    ls = Lockstep(dut, load("spi_target.s", clkdiv), label="spi_target")
+    await ls.reset_and_load()
+    sent = [bytes([0x9F, 0x00]), bytes([0x55])]
+    replies = bytes([0xA0, 0x5A, 0xC3])
+    ls.send(replies)
+
+    miso_bits = []
+    for cs, sck, mosi, sample in spi_controller_steps(sent, half=12):
+        if sample:  # SCK rises on this tick: the controller reads MISO as it is now
+            level = uio_drive(ls.emu, miso_bit)
+            miso_bits.append(1 if level is None else level)
+        await ls.tick(uio=(cs << cs_bit) | (mosi << mosi_bit) | (sck << sck_bit))
+
+    assert bytes(ls.received) == b"".join(sent)
+    assert bytes(int("".join(map(str, miso_bits[i : i + 8])), 2) for i in range(0, 24, 8)) == replies
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_i2c_target(dut, clkdiv):
+    """The I2C target, fed what it saw when the controller firmware talked to it in the emulator."""
+    from test_i2c_target import Link, read, write, WRITE
+
+    link = Link()
+    replies = b"\xc3\x3c"
+    link.target.host_write(replies)
+    link.transfer(write(WRITE, b"\x20\x55", stop=False) + read(2))
+    assert bytes(link.received) == b"\x20\x55"
+
+    start_clock(dut)
+    ls = Lockstep(dut, load("i2c_target.s", clkdiv), label="i2c_target")
+    await ls.reset_and_load()
+    ls.send(replies)
+    for scl, sda in link.target_inputs:
+        await ls.tick(uio=(scl << 2) | (sda << 3))
+    assert bytes(ls.received) == b"\x20\x55"
+    assert not ls.to_send and not ls.emu.tx_fifo, "both bytes were read by the controller"

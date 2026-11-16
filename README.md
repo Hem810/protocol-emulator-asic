@@ -9,18 +9,21 @@ Tiny Tapeout at 8x4 tiles. Built on the
 
 - **Chip (`src/project.v`)**: the engine with its program memory and FIFOs, and an SPI host
   interface, wired to the pins. End-to-end tests load each firmware program over SPI and check
-  it against a device model on the pins. A rough Yosys estimate is about 3,100 generic cells,
-  around a tenth of the 8x4 budget. It has not been through the Tiny Tapeout flow yet, so there
-  is no real area or timing.
+  it against a device model on the pins. A rough Yosys estimate is about 4,900 generic cells,
+  around a seventh of the 8x4 budget. An earlier version (instruction set v1, 32 instructions
+  of memory) passed the Tiny Tapeout flow at 6.7% utilisation; this version has not been
+  through it yet.
 - **RTL engine (`src/pemu_core.v`)**: matches the emulator tick for tick on the three firmware
   programs and on 120,000 ticks of random programs.
-- **Software model (`sw/pemu/`)**: instruction set v1 (see `sw/pemu/isa.py`), an assembler and
+- **Software model (`sw/pemu/`)**: instruction set v2 (see `sw/pemu/isa.py`), an assembler and
   a tick-accurate emulator. Iterate on the architecture here first; the emulator is the golden
   model for the RTL.
-- **Firmware (`sw/programs/`)**: UART transmit, an SPI controller (mode 0) and an I2C controller
-  (START, repeated START, STOP, read, write, clock stretching), each tested against a bus model.
-  `docs/isa-notes.md` records what the first draft of the instruction set made hard and how v1
-  answers it.
+- **Firmware (`sw/programs/`)**: UART transmit and receive, an SPI controller and an SPI target
+  (mode 0), and an I2C controller and an I2C target (START, repeated START, STOP, read, write,
+  clock stretching). Each is tested against a bus model or against its counterpart, and all
+  six run on the chip.
+  `docs/isa-notes.md` records what each round of firmware found missing in the instruction set
+  and how the next version answered it.
 
 ## Layout
 
@@ -32,11 +35,11 @@ Tiny Tapeout at 8x4 tiles. Built on the
 | `test/engine/` | Lockstep tests: the RTL core against the emulator |
 | `test/mutation.py` | Mutation check for the RTL and the firmware |
 | `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (emulator), `host.py` (host side of the SPI interface) |
-| `sw/programs/` | Firmware: `uart_tx.s`, `spi_controller.s`, `i2c_controller.s` |
+| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s` |
 | `sw/tests/` | pytest tests for the assembler, emulator and firmware; `bus_models.py` has the SPI and I2C device models |
 | `docs/info.md` | Datasheet page used by Tiny Tapeout: pins, host interface, how to test |
 | `docs/verification.md` | How the design is verified, and what is not covered yet |
-| `docs/isa-notes.md` | Why the instruction set looks the way it does: v0 problems, v1 changes, open questions |
+| `docs/isa-notes.md` | Why the instruction set looks the way it does: what each version fixed, and open questions |
 
 ## Running the tests
 

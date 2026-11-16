@@ -28,7 +28,7 @@ module tt_um_hem810_protocol_emulator (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  localparam ADDR_W = 5;  // 32 instructions of program memory
+  localparam ADDR_W = 6;  // 64 instructions of program memory
 
   // Every input goes through two flip-flops before anything uses it. The
   // program therefore sees its inputs two clocks late.
@@ -46,6 +46,8 @@ module tt_um_hem810_protocol_emulator (
   wire              cfg_msb_first;
   wire [       7:0] cfg_opendrain;
   wire [       3:0] cfg_side_pin;
+  wire [       3:0] cfg_esc_pin;
+  wire [ADDR_W-1:0] cfg_esc_addr;
   wire [ADDR_W-1:0] cfg_last;
   wire              prog_we;
   wire [ADDR_W-1:0] prog_addr;
@@ -57,6 +59,8 @@ module tt_um_hem810_protocol_emulator (
   wire              rx_rd;
   wire [       7:0] rx_rdata;
   wire [       2:0] rx_level;
+  wire [       3:0] flags;
+  wire [       3:0] flags_clear;
 
   wire              host_miso;
   wire [       7:0] core_uo;
@@ -75,6 +79,8 @@ module tt_um_hem810_protocol_emulator (
       .cfg_msb_first(cfg_msb_first),
       .cfg_opendrain(cfg_opendrain),
       .cfg_side_pin (cfg_side_pin),
+      .cfg_esc_pin  (cfg_esc_pin),
+      .cfg_esc_addr (cfg_esc_addr),
       .cfg_last     (cfg_last),
       .prog_we      (prog_we),
       .prog_addr    (prog_addr),
@@ -85,7 +91,9 @@ module tt_um_hem810_protocol_emulator (
       .tx_level     (tx_level),
       .rx_rd        (rx_rd),
       .rx_rdata     (rx_rdata),
-      .rx_level     (rx_level)
+      .rx_level     (rx_level),
+      .flags        (flags),
+      .flags_clear  (flags_clear)
   );
 
   pemu_core #(
@@ -98,11 +106,15 @@ module tt_um_hem810_protocol_emulator (
       .cfg_msb_first(cfg_msb_first),
       .cfg_opendrain(cfg_opendrain),
       .cfg_side_pin (cfg_side_pin),
+      .cfg_esc_pin  (cfg_esc_pin),
+      .cfg_esc_addr (cfg_esc_addr),
       .cfg_last     (cfg_last),
       .prog_we      (prog_we),
       .prog_addr    (prog_addr),
       .prog_wdata   (prog_wdata),
       .fifo_clear   (fifo_clear),
+      .flags        (flags),
+      .flags_clear  (flags_clear),
       .tx_wr        (tx_wr),
       .tx_wdata     (tx_wdata),
       .tx_level     (tx_level),

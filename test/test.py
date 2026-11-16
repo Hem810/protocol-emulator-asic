@@ -16,14 +16,17 @@ from cocotb.triggers import ClockCycles, FallingEdge, Timer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
-from bus_models import I2cTarget, SpiTarget  # noqa: E402
+import test_i2c_target as i2c_link  # noqa: E402
+from bus_models import I2cTarget, SpiTarget, set_uio_in, spi_controller_steps, uio_drive  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
+from pemu.emu import Emu  # noqa: E402
 from test_i2c import ADDR, REGISTER_READ  # noqa: E402
 
 CS_N, SCK, MOSI = 5, 6, 7  # ui_in bits of the host SPI
 MISO = 7  # uo_out bit of the host SPI
 UART_TX = 4  # uo_out bit, as in uart_tx.s
+UART_RX = 3  # ui_in bit, as in uart_rx.s
 
 ECHO = "loop: pull\nmov isr, osr\npush\njmp loop"  # returns every byte it is sent
 
@@ -110,7 +113,9 @@ class Chip:
             want = min(status.rx_level, expect - len(received))
             if want:
                 received += (await self.transfer(host.read(host.REG_FIFO, want)))[1:]
-        raise AssertionError(f"gave up with {len(to_send)} bytes unsent and {len(received)} of {expect} received")
+        raise AssertionError(
+            f"gave up with {len(to_send)} bytes unsent and {len(received)} of {expect} received: {bytes(received).hex(' ')}"
+        )
 
 
 # --- things attached to the program's pins ---------------------------------
@@ -194,17 +199,20 @@ async def test_link(dut, half_ns):
 async def test_settings(dut):
     chip = Chip(dut)
     await chip.reset()
-    prog = firmware("i2c_controller.s")
+    prog = firmware("i2c_target.s")  # it uses every setting
     size = len(prog.words)
-    expected = [49, 0, 0x10 | 10, 0x0C, size - 1, size]  # clkdiv 50, MSB first, side pin 10, uio2+3 open drain
+    assert (prog.clkdiv, prog.msb_first, prog.opendrain, prog.escape_pin) == (2, True, 0x0C, 11)
+    assert 0 < prog.escape_addr < size
+    # CLKDIV low and high, PINCFG, OPENDRAIN, ESC_PIN, ESC_ADDR, LAST, PROG_ADDR
+    expected = [1, 0, 0x10, 0x0C, 11, prog.escape_addr, size - 1, size]
 
     await chip.transfer(host.load(prog))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 6))) == [0x00] + expected
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8))) == [0x00] + expected
 
     # While the engine runs, the settings cannot be changed.
     await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_RUN]))
-    await chip.transfer(host.write(host.REG_CLKDIV_L, [1, 2, 3, 4, 5, 6]))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 6))) == [0x80] + expected
+    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09]))
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8))) == [0x80] + expected
     # CTRL, then STATUS: the register number goes up by one.
     assert list(await chip.transfer(host.read(host.REG_CTRL, 2))) == [0x80, 0x01, 0x80]
 
@@ -344,3 +352,110 @@ async def test_load_a_second_program_without_a_reset(dut):
     receiver = cocotb.start_soon(uart_receive(dut, 1, clocks_per_bit=8 * prog.clkdiv))
     await chip.exchange(b"A", 0)
     assert await receiver == b"A"
+
+
+async def uart_send(chip: Chip, data: bytes, clocks_per_bit: int) -> None:
+    """Send 8N1 bytes into the UART RX pin."""
+    for byte in data:
+        for bit in [0] + [(byte >> i) & 1 for i in range(8)] + [1]:
+            chip._ui(UART_RX, bit)
+            await ClockCycles(chip.dut.clk, clocks_per_bit)
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_uart_rx(dut):
+    chip = Chip(dut)
+    chip.ui |= 1 << UART_RX  # the line idles high
+    await chip.reset()
+    prog = firmware("uart_rx.s")
+    await chip.start(prog)
+    await ClockCycles(dut.clk, 4 * prog.clkdiv)  # like any UART, it must see the line idle before the first byte
+
+    message = b"Hi\x00\xff"
+    cocotb.start_soon(uart_send(chip, message, clocks_per_bit=8 * prog.clkdiv))
+    assert await chip.exchange(b"", len(message)) == message
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_spi_target(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    dut.uio_in.value = 1  # CS (uio[0]) high
+    await chip.start(firmware("spi_target.s"))
+
+    sent = [bytes([0x9F, 0x00]), bytes([0x55])]
+    replies = bytes([0xA0, 0x5A, 0xC3])
+    await chip.exchange(replies, 0)  # queue what the target will send
+
+    # An SPI controller on uio[0] (CS), uio[1] (MOSI) and uio[3] (SCK), reading uio[2] (MISO).
+    miso_bits = []
+    for cs, sck, mosi, sample in spi_controller_steps(sent, half=16):
+        if sample:  # SCK rises on this step: the controller reads MISO as it is now
+            miso_bits.append(uio_level(dut, 2, 1))
+        dut.uio_in.value = cs | (mosi << 1) | (sck << 3)
+        await FallingEdge(dut.clk)
+
+    assert bytes(int("".join(map(str, miso_bits[i : i + 8])), 2) for i in range(0, 24, 8)) == replies
+    assert await chip.exchange(b"", 3) == b"".join(sent)
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_flags(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    await chip.start(assemble("flag 0\nflag 2\nhalt: jmp halt"))
+    await ClockCycles(dut.clk, 10)
+
+    assert (await chip.status()).flagged
+    assert await chip.transfer(host.read(host.REG_FLAGS, 1)) == bytes([0x88, 0b0101])  # STATUS, then FLAGS
+    await chip.transfer(host.write(host.REG_FLAGS, [0b0001]))  # writing 1 clears that flag only
+    assert (await chip.transfer(host.read(host.REG_FLAGS, 1)))[1] == 0b0100
+    assert (await chip.status()).flagged
+
+    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_CLEAR]))  # so does emptying the FIFOs
+    assert await chip.transfer(host.read(host.REG_FLAGS, 1)) == bytes([0x00, 0x00])
+
+
+async def attach_i2c_controller(dut, controller: Emu, replies: bytearray) -> None:
+    """Our I2C controller firmware, running in the emulator, on uio[2] (SCL) and uio[3] (SDA)."""
+    clock = 0
+    while True:
+        await FallingEdge(dut.clk)
+        levels = []
+        for bit in (2, 3):
+            assert uio_level(dut, bit, 0) != 1, "the chip must never drive an I2C line high"
+            chip_low = uio_level(dut, bit, 1) == 0
+            levels.append(0 if chip_low or uio_drive(controller, bit) == 0 else 1)
+        scl, sda = levels
+        dut.uio_in.value = (scl << 2) | (sda << 3)
+        if (clock + 1) % controller.prog.clkdiv == 0:
+            set_uio_in(controller, 2, scl)
+            set_uio_in(controller, 3, sda)
+            controller.tick()
+            replies += controller.host_read()
+        clock += 1
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_i2c_target(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    dut.uio_in.value = 0b1100  # the bus idles high
+    controller = Emu(firmware("i2c_controller.s"))
+    replies = bytearray()  # what the controller reports to its own host
+    cocotb.start_soon(attach_i2c_controller(dut, controller, replies))
+    await chip.start(firmware("i2c_target.s"))
+    await ClockCycles(dut.clk, 20)
+
+    # The controller writes two bytes to the chip, then reads two back.
+    frames = i2c_link.write(i2c_link.WRITE, b"\x20\x55", stop=False) + i2c_link.read(2)
+    for data, flags in frames:
+        controller.host_write(bytes([flags, data]))
+    assert await chip.exchange(b"\xc3\x3c", 2) == b"\x20\x55"
+
+    for _ in range(200):
+        if len(replies) == 2 * len(frames):
+            break
+        await ClockCycles(dut.clk, 500)
+    assert bytes(replies[0::2]) == bytes([i2c_link.WRITE, 0x20, 0x55, i2c_link.READ, 0xC3, 0x3C])
+    assert [byte & 1 for byte in replies[1::2]] == [0, 0, 0, 0, 0, 1], "ACK levels the controller saw"

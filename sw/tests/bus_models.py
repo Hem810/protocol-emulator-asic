@@ -172,3 +172,57 @@ class I2cTarget:
         self.ptr = (self.ptr + 1) & 0xFF
         self.events.append(("read", self._out))
         self.sda_low = not self._out >> 7
+
+
+def uart_line(
+    data: bytes, bit_ticks: float = 8.0, start: float = 20.0, gap: float = 0.0, bad_stop: frozenset = frozenset()
+) -> list[int]:
+    """The line a UART transmitter (8N1, LSB first) drives, one level per tick.
+
+    The first start bit begins `start` ticks in; neither it nor `bit_ticks` has
+    to be a whole number, so the edges can fall anywhere between ticks. `gap` is
+    extra idle time after each stop bit. Bytes whose index is in `bad_stop` are
+    sent with a low stop bit.
+    """
+    edges = []  # (time, new level)
+    time = start
+    for index, byte in enumerate(data):
+        bits = [0] + [(byte >> i) & 1 for i in range(8)] + [0 if index in bad_stop else 1]
+        for bit in bits:
+            edges.append((time, bit))
+            time += bit_ticks
+        edges.append((time, 1))  # idle
+        time += gap
+    line, level = [], 1
+    for tick in range(int(time) + 40):
+        while edges and edges[0][0] <= tick:
+            level = edges.pop(0)[1]
+        line.append(level)
+    return line
+
+
+def spi_controller_steps(
+    transactions: list[bytes], half: int, setup: int | None = None, gap: int = 0, idle: int = 20
+) -> list[tuple[int, int, int, bool]]:
+    """What an SPI controller (mode 0, MSB first) drives, tick by tick.
+
+    Each step is (cs, sck, mosi, sample). `sample` marks the tick on which SCK
+    rises, which is when the controller reads MISO. Every SCK phase lasts
+    `half` ticks; CS falls `setup` ticks before the first rising edge (`half`
+    by default); `gap` adds low time between bytes; CS is high for `idle` ticks
+    around each transaction.
+    """
+    steps = [(1, 0, 0, False)] * idle
+    for data in transactions:
+        mosi = 0
+        for index, byte in enumerate(data):
+            for bit in range(7, -1, -1):
+                mosi = (byte >> bit) & 1
+                low = half
+                if bit == 7:
+                    low = (half if setup is None else setup) if index == 0 else half + gap
+                steps += [(0, 0, mosi, False)] * low
+                steps += [(0, 1, mosi, True)] + [(0, 1, mosi, False)] * (half - 1)
+        steps += [(0, 0, mosi, False)] * half
+        steps += [(1, 0, 0, False)] * idle
+    return steps

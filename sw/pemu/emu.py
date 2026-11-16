@@ -1,4 +1,4 @@
-"""Tick-accurate emulator for ISA v1. See isa.py for the instruction set.
+"""Tick-accurate emulator for ISA v2. See isa.py for the instruction set.
 
 This is the golden model: the RTL engine should match it tick for tick.
 """
@@ -31,6 +31,7 @@ class Emu:
         self.uio_out = 0
         self.uio_oe = 0
         self.ticks = 0
+        self.flags = 0  # sticky bits set by FLAG; the host reads and clears them
         self.tx_fifo.clear()
         self.rx_fifo.clear()
 
@@ -106,6 +107,7 @@ class Emu:
             return
 
         ins = isa.decode(self.prog.words[self.pc])
+        self._escaped = False
         next_pc = self._execute(ins)  # reads pins before the side-set is applied
         if ins.side:
             if self.prog.side_pin is None:
@@ -113,7 +115,7 @@ class Emu:
             self.write_pin(self.prog.side_pin, 1 if ins.side == isa.SIDE_HIGH else 0)
         if next_pc is not None:
             self.pc = next_pc
-            self.delay = ins.delay
+            self.delay = 0 if self._escaped else ins.delay
 
     def _execute(self, ins: Instr) -> int | None:
         """Run one instruction. Returns the next pc, or None if it stalled."""
@@ -124,7 +126,14 @@ class Emu:
             return ins.arg if self._condition(ins.cond) else next_pc
         if ins.op == isa.OP_WAIT:
             if self.read_pin(pin) != ins.arg >> 7:
-                return None
+                if not ins.arg & isa.WAIT_ESCAPE:
+                    return None
+                if self.prog.escape_pin is None:
+                    raise ValueError(f"escape at pc={self.pc}, but the program has no escape pin")
+                if self.read_pin(self.prog.escape_pin) != bool(ins.arg & isa.WAIT_ESCAPE_HIGH):
+                    return None
+                self._escaped = True
+                return self.prog.escape_addr
         elif ins.op == isa.OP_IN:
             self._shift_in(self.read_pin(pin))
         elif ins.op == isa.OP_OUT:
@@ -146,6 +155,12 @@ class Emu:
                 if not self.tx_fifo:
                     return None
                 self.osr = self.tx_fifo.popleft() & isa.REG_MASK
+            elif sub == isa.MISC_PEEK:
+                if not self.tx_fifo:
+                    return None
+                self.osr = self.tx_fifo[0] & isa.REG_MASK
+            elif sub == isa.MISC_FLAG:
+                self.flags |= 1 << (ins.arg & 3)
             elif sub == isa.MISC_PUSH:
                 if len(self.rx_fifo) >= self.fifo_depth:
                     return None
@@ -168,6 +183,10 @@ class Emu:
             return True
         if name == "osr":
             return self._shift_out() == 1
+        if name == "xney":
+            return self.x != self.y
+        if name == "empty":
+            return not self.tx_fifo
         reg = name[0]  # xz, xdec, yz, ydec
         value = getattr(self, reg)
         if name.endswith("dec"):
