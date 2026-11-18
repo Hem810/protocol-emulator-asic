@@ -445,16 +445,22 @@ test of that.
 ### What v3 costs
 
 About 19,400 generic cells against v2's 4,900, most of it the program memory. v2 came out at
-11.1% of the 8x4 area in the Tiny Tapeout flow; at the same ratio v3 is about 44%. The longest
-path grew from 28 to 29 gates: the block an engine fetches from is chosen by a two-bit owner,
-and the instruction it gets is chosen by the block of its pc. v3 has not been through the flow
-yet, so placement, routing and timing are still to be confirmed.
+11.1% of the 8x4 area in the Tiny Tapeout flow; at the same ratio v3 would be about 44%. It came
+out at 60.6% (46,061 cells, 5,239 of them flip-flops), because the flow added far more buffers,
+mostly to carry the program memory's write data to all 256 words. The longest path grew from
+28 to 29 gates: the block an engine fetches from is chosen by a two-bit owner, and the
+instruction it gets is chosen by the block of its pc. It passed the precheck, met timing at
+50 MHz with 2.1 ns to spare at the slow corner, and passed all 28 end-to-end tests on the
+gate-level netlist. The write path's fanout left a few slew, capacitance and antenna warnings
+(`docs/verification.md`). Since then each block holds its own copy of a write for a clock, so
+a write bit drives 32 words instead of 256 (below, under the RTL).
 
 ## Still open
 
-- Whether v3 places, routes and meets timing in the Tiny Tapeout flow at about half the area.
-  If routing is tight, latches instead of flip-flops for program memory would roughly halve the
-  storage.
+- About 40% of the 8x4 area is left. Latches instead of flip-flops for program memory would
+  roughly halve the storage, if more room is needed.
+- Whether the held program writes clear the slew, capacitance and antenna warnings, and what
+  the extra multiplexer on the fetch path costs in timing; that needs another run of the flow.
 - Engine to engine: FIFO chaining and waiting on another engine, if a program needs them.
 - Opcode 7 and most of the `misc` sub-opcodes are free. Candidates: CRC and clock-recovery
   helpers for USB and Ethernet.
@@ -466,6 +472,13 @@ yet, so placement, routing and timing are still to be confirmed.
   needs that address. In v3 it wraps to the program's start (`START`) rather than to 0.
 - **The program memory has a synchronous read**, like an SRAM macro. The engine fetches the
   next instruction as the current one completes, so a macro can replace the flip-flops later.
+- **Each block of program memory holds a write for a clock** before it goes in, so each bit
+  of a write drives one block's 32 words rather than all 256. The first v3 run of the flow
+  spread every write bit across the die and broke slew, capacitance and antenna limits on the
+  way. A read on the clock the held write goes in returns the held word, so nothing outside the
+  memory can tell. The check for that read is made a clock early, when the write arrives,
+  to keep it off the fetch path. That is safe because a block can only be written while its
+  engine is halted, so the engine's read address cannot change in between.
 - **Pin inputs are synchronised outside the engine.** The engine matches the emulator exactly;
   the top level adds two clocks of input delay that the emulator does not model.
 - **The host interface is an SPI target** on `ui[5..7]` and `uo[7]` (`src/pemu_host.v`, described

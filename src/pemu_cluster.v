@@ -152,6 +152,7 @@ module pemu_cluster (
           .ADDR_W(5)
       ) u_mem (
           .clk  (clk),
+          .rst_n(rst_n),
           .we   (prog_we && prog_block == b),
           .waddr(prog_addr[4:0]),
           .wdata({prog_hi, bus_wdata}),

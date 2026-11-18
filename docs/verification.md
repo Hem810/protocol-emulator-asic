@@ -106,6 +106,10 @@ Three kinds of run:
   four engines at once, sharing pins and fed by one host, compared at every clock. These must
   have had two engines driving one `uo` pin, two driving one `uio` pin, and one `uio` pin
   driven high and low at once, at least 50 times each.
+- **An engine started just after a write.** Program memory holds each write for a clock before
+  it goes in (see the Tiny Tapeout flow below). An engine started on the clock after a word of
+  its program is written must run its first word: the new one if that write was to the first
+  word, read from the held write, and the one in memory if it was to any other word.
 - **Random programs.** 300 programs of random valid instructions, 400 ticks each (120,000
   ticks), each on a random engine at a random address. Settings, pin inputs and host behaviour
   are random too, including a careless host that writes to a full FIFO and reads from an empty
@@ -154,9 +158,9 @@ chip's clock, and device models sit on the program's pins.
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
 runs the tests. A change the tests do not catch is a gap in the tests. There are 79 firmware
-mutants, 18 host-interface mutants and 45 engine and cluster mutants (the engine's 27 from v2,
-and 18 for v3: the shared pins, the program memory blocks, the start address and the
-registers), and all 142 are caught. A mutant that hangs the simulator is stopped after 15
+mutants, 18 host-interface mutants and 47 engine and cluster mutants (the engine's 27 from v2,
+and 20 for v3: the shared pins, the program memory blocks and their held writes, the start
+address and the registers), and all 144 are caught. A mutant that hangs the simulator is stopped after 15
 minutes and counts as caught.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
@@ -197,18 +201,39 @@ Moving to four engines found one more:
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) | v3 |
+| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) | v3 (commit `cf63bbd`) |
 | --- | --- | --- | --- |
 | Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions |
-| Precheck | passed | passed | not run yet |
-| Setup, hold, slew, capacitance, antenna violations | none | none | |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | |
-| Effective utilisation | 6.7% | 11.1% | |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | |
+| Precheck | passed | passed | passed |
+| Setup, hold violations | none | none | none (worst setup slack 2.1 ns, slow corner) |
+| Slew, capacitance, antenna violations | none | none | 22 slew (slow corner only), 14 capacitance, 1 antenna net: warnings, see below |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
+
+v3 came out at 60.6%, not the 44% that scaling v2 by the Yosys cell count predicted. Flip-flops
+grew in proportion (1,327 to 5,239), but buffers grew faster: about 16,400 of the 46,061 cells
+are buffers, inserted to drive the program memory's write path and to fix hold times.
+
+v3's slew, capacitance and antenna violations are warnings, and the precheck passed with them.
+All of them are in the program memory's write path, which fans out to every word:
+
+- each bit of the instruction being written (the high byte held in `prog_hi`, and the bus
+  write data) drives one input of each of the 256 words, through a tree of small buffers; a few
+  of those buffers drive more than their limit, and one long branch breaks the antenna rule;
+- the word-select decode for one 32-word block drives 32 words.
+
+This path is used only while the host loads a program, and it meets timing, but it would only
+get worse as the chip fills. Since that run each block of program memory holds its own copy of
+a write for a clock before it goes in (`src/pemu_progmem.v`), so a write bit drives the 32
+words of one block, from a register beside them. A read on the clock the held write goes in
+returns the held word, so the chip behaves as before, clock for clock; the chip model did not
+change, and a new lockstep test covers the one case where the difference could show. This
+version has not been through the flow yet.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.
@@ -217,9 +242,13 @@ Locally:
 
 - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
   because the template calls the top-level file `project.v`.)
-- `make synth`: Yosys maps the chip to about 19,400 generic gates and flip-flops (v2: 4,900),
-  with a longest path of 29 gates (v2: 28). This is a rough guide only: it uses no IHP cells
-  and does no placement or routing.
+- `make synth`: Yosys maps the chip to about 17,400 generic gates and flip-flops (v2: 4,900),
+  with a longest path of 33 gates (v2: 28). Before the held program writes it was 19,400
+  and 29. The held write adds one 2-to-1 multiplexer to the fetch path. The rest of the
+  difference is how ABC happens to map the same logic: with the held write but without that
+  multiplexer, the path comes out at 31. This is a rough guide only: it uses no IHP cells and
+  does no placement or routing, and only the flow's timing analysis says what the change
+  costs.
 
 ## Not covered yet
 

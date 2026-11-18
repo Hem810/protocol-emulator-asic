@@ -17,6 +17,7 @@ import random
 import sys
 import zlib
 from collections import Counter, deque
+from dataclasses import replace
 from pathlib import Path
 
 import cocotb
@@ -157,7 +158,7 @@ class Lockstep:
         self.dut.bus_sel.value = 0
         self.chip.deselect()
 
-    async def reset_and_load(self) -> None:
+    async def reset_and_load(self, start: bool = True) -> None:
         dut = self.dut
         dut.rst_n.value = 0
         dut.bus_sel.value = 0
@@ -179,7 +180,8 @@ class Lockstep:
             await self.transaction(0, host.REG_PROG_DATA, words)
             await self.transaction(engine, host.REG_CLKDIV_L, host.settings(prog))
         assert self.chip.owners == self.owners
-        await self.transaction(0, host.REG_CTRL, host.ctrl(start=self.programs))
+        if start:
+            await self.transaction(0, host.REG_CTRL, host.ctrl(start=self.programs))
         self._compare()
 
     def send(self, data: bytes, engine: int | None = None) -> None:
@@ -626,6 +628,42 @@ async def test_random_programs(dut):
         dut._log.info("  %-28s %6d", name, coverage[name])
     missing = [name for name in REQUIRED if coverage[name] < 50]
     assert not missing, f"the random programs never exercised: {missing}"
+
+
+@cocotb.test()
+async def test_engine_started_just_after_a_write(dut):
+    """An engine started on the clock after a word of its program is written.
+
+    Program memory holds each write for a clock before it goes in, so this is
+    when the engine's first word has to come from the held write if that write
+    was to the first word, and from the memory if it was to any other word.
+    The program is loaded, one word is written again (the first word, which
+    was loaded with a different value, or the last word), and the engine is
+    started on the very next clock.
+    """
+    start_clock(dut)
+    for index in range(16):
+        rng = random.Random(f"started after a write {index}")
+        value = rng.randrange(isa.SET_MAX + 1)
+        first, other = (isa.encode(Instr(isa.OP_SET, v)) for v in (value, value ^ 0x55))
+        prog = random_program(rng)
+        prog = replace(prog, clkdiv=1, words=[first] + prog.words[1:-1] + [other])
+        rewrite_first = index % 2 == 0
+        loaded = replace(prog, words=[other] + prog.words[1:]) if rewrite_first else prog
+        ls = Lockstep(dut, loaded, label=f"started after a write {index}", engine=index % NUM_ENGINES,
+                      origin=rng.randrange(isa.PROG_SIZE - len(prog.words) + 1))
+        await ls.reset_and_load(start=False)
+        address = ls.prog.origin if rewrite_first else ls.prog.last
+        word = first if rewrite_first else other
+        await ls.transaction(0, host.REG_PROG_ADDR, [address])
+        await ls.transaction(0, host.REG_PROG_DATA, word.to_bytes(2, "big"))
+        await ls.transaction(0, host.REG_CTRL, host.ctrl(start=[ls.engine]))
+        ls.prog = ls.programs[ls.engine] = replace(ls.prog, words=prog.words)
+        ls._compare()
+        await ls.clock()
+        assert ls.emu.x == value, ls._where("the model did not start with the first word")
+        for _ in range(8):
+            await ls.clock()
 
 
 # --- receive-side firmware ---------------------------------------------------
