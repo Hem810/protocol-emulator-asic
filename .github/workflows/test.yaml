@@ -60,5 +60,5 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
-            test/engine/tb_core.fst
+            test/engine/tb_cluster.fst
             test/engine/results.xml

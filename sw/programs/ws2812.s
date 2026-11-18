@@ -11,9 +11,9 @@
 ; newer parts want 280 us): the line rests low and the LEDs show what they got.
 ; So within a frame the host must not let the FIFO run dry; a byte lasts 9.6 us.
 ;
-; The program has no instruction to spare between bytes, so `next` is at
-; address 0 and the last bit runs off the end of the program: the pc wraps to
-; 0 and the pull and set there are the last bit's low time.
+; The program has no instruction to spare between bytes, so `next` is its
+; first instruction and the last bit runs off the end of the program: the pc
+; wraps to the start, and the pull and set there are the last bit's low time.
 
 .clkdiv 6
 .order msb

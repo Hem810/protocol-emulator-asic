@@ -6,8 +6,10 @@ of it, and a mutation check then tests the tests.
 | Layer | Checked against | Where |
 | --- | --- | --- |
 | Assembler and emulator | Hand-written expectations, one behaviour per test | `sw/tests/test_pemu.py` |
+| Chip model: four engines, shared memory and pins, host registers | Hand-written expectations | `sw/tests/test_chip.py`, `test_host.py` |
 | Firmware (UART, SPI, I2C, JTAG, WS2812, 1-Wire, PS/2, SWD) | Bus models that follow the protocol, not the program | `sw/tests/` |
-| RTL core | The emulator, compared after every tick | `test/engine/` |
+| Firmware on several engines at once | The same bus models, and each other | `sw/tests/test_multi.py` |
+| RTL: the four engines with their memory, pins and registers | The chip model, compared at every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
 | All of the tests | Deliberately broken RTL and firmware | `test/mutation.py` |
 
@@ -65,31 +67,57 @@ being right, the tests check:
   power-up, memory written and read back, posted reads with auto-increment, WAIT retried,
   FAULT and a parity error reported.
 
-## RTL core against the emulator
+## Firmware on several engines
 
-The emulator is the golden model. `test/engine/test_engine.py` runs a program in the emulator
-and in `src/pemu_core.v` at the same time, with the same pin inputs and host traffic. After
-every tick these must be identical: `pc`, `x`, `y`, `isr`, `osr`, the delay counter, `uo_out`,
-`uio_out`, `uio_oe`, and both FIFO levels. Every byte the host reads is also compared.
+`sw/tests/test_multi.py` runs the firmware in the chip model (`sw/pemu/chip.py`), several
+programs at a time, each loaded through the same host code that drives the real chip:
 
-Two kinds of program are run:
+- **Four protocols side by side:** UART transmit and receive, the SPI controller with its
+  device model, and WS2812 LEDs, on four engines with four clock dividers. The UART transmitter
+  is looped back into the receiver, and the LED and SPI models check their timing as before.
+- **One program on two engines:** the UART transmitter on two pins at two speeds.
+- **The chip talking to itself:** the I2C controller and target on two engines, sharing SCL and
+  SDA with only pull-ups, with the I2C bus timing checked; and the SPI controller and target on
+  two engines in all four modes.
+
+## RTL against the chip model
+
+The chip model is the golden model. `test/engine/test_engine.py` runs programs in the model and
+in `src/pemu_cluster.v` (four engines, the program memory, the pins and the host's registers) at
+the same time, with the same pin inputs and the same register accesses, one per clock at most,
+as the SPI interface makes them. At every tick these must be identical: each running engine's
+`pc`, `x`, `y`, `isr`, `osr` and delay counter, its FIFO levels and flags, `uo_out`, `uio_out`,
+`uio_oe` and the summary byte. Every register the host reads is also compared, before the clock
+edge that takes it.
+
+Each program is loaded the way the host loads it: block owners, then the instructions, then the
+settings, then a start. A single program goes on a different engine and at a different address
+in each test, and the blocks it does not use are given to random engines, which must make no
+difference.
+
+Three kinds of run:
 
 - **The firmware.** Each of the eleven programs, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
-  three); the two SPI programs in all four modes. The I2C target is
-  fed what it saw when the I2C controller firmware talked to it in the emulator.
+  three); the two SPI programs in all four modes. The I2C target is fed what it saw when the
+  I2C controller firmware talked to it in the emulator.
+- **Several engines at once:** the I2C controller and target on one chip; UART out and back,
+  an SPI controller and WS2812 LEDs on four engines; and 30 sets of four random programs on
+  four engines at once, sharing pins and fed by one host, compared at every clock. These must
+  have had two engines driving one `uo` pin, two driving one `uio` pin, and one `uio` pin
+  driven high and low at once, at least 50 times each.
 - **Random programs.** 300 programs of random valid instructions, 400 ticks each (120,000
-  ticks). Settings, pin inputs and host behaviour are random too, including a careless host
-  that writes to a full FIFO and reads from an empty one. Bits that an instruction ignores are
-  randomised as well.
+  ticks), each on a random engine at a random address. Settings, pin inputs and host behaviour
+  are random too, including a careless host that writes to a full FIFO and reads from an empty
+  one. Bits that an instruction ignores are randomised as well.
 
 The random test keeps functional coverage counters and fails if any item was hit fewer than 50
 times: every instruction, every `jmp` condition both taken and not taken, each instruction
 that can stall actually stalling, side-set in both directions including on a stalled
-instruction, a `wait` escaping, open-drain writes, a flag cleared by the host, and the
-careless host cases.
+instruction, a `wait` escaping, open-drain writes, a flag cleared by the host, the program
+counter wrapping back to the start, and the careless host cases.
 
-A failure prints the tick, the registers that differ, the program and its settings.
+A failure prints the clock, the registers that differ, the programs and their settings.
 `PEMU_SEED` and `PEMU_RANDOM_PROGRAMS` change the seed and the number of programs.
 
 ## The whole chip, through its pins
@@ -98,10 +126,12 @@ A failure prints the tick, the registers that differ, the program and its settin
 bit-bangs the SPI interface on `ui[5..7]` and `uo[7]`, with an SCK that is not aligned to the
 chip's clock, and device models sit on the program's pins.
 
-- **Host interface:** the ID and status bytes at three SCK speeds (the fastest is 5.6 MHz, the
-  limit of clk/8 is 6.25 MHz), settings read back, FIFO limits, clearing the FIFOs, the flags,
-  a transaction cut short mid-byte, and writes to the settings and the program being ignored
-  while the engine runs.
+- **Host interface:** the ID and summary bytes at three SCK speeds (the fastest is 5.6 MHz,
+  the limit of clk/8 is 6.25 MHz), settings read back for one engine and locked only while that
+  engine runs, the run bits and block owners, FIFO limits, clearing one engine's FIFOs and not
+  another's, the flags and the summary, a transaction cut short mid-byte, half an instruction
+  dropped at the end of a transaction, and program words for a running engine's block being
+  ignored.
 - **A race:** a byte that the program pushes while the host is part-way through reading an
   empty FIFO must not be lost.
 - **Firmware end to end:** each program is loaded over SPI and run. The UART output is decoded
@@ -113,7 +143,10 @@ chip's clock, and device models sit on the program's pins.
   register from the I2C device with clock stretching on every bit. The UART receiver is fed
   bytes on `ui[3]`, the SPI target is driven by an SPI controller, and the I2C target is
   written to and read by the I2C controller firmware running in the emulator. A second
-  program is loaded without a reset in between. 1-Wire and PS/2 run at a tenth of their clock
+  program is loaded without a reset in between.
+- **Several engines:** the UART transmitter on one engine looped back to the receiver on
+  another; the I2C controller and target on two engines talking over the chip's own pins with
+  pull-ups; and a program loaded and started on one engine while another keeps running. 1-Wire and PS/2 run at a tenth of their clock
   divider, with their bus models counting each clock as 200 ns: the chip as it would run from
   a 5 MHz clock, in a tenth of the simulation time.
 
@@ -121,7 +154,10 @@ chip's clock, and device models sit on the program's pins.
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
 runs the tests. A change the tests do not catch is a gap in the tests. There are 79 firmware
-mutants, 18 host-interface mutants and 27 engine mutants, and all 124 are caught.
+mutants, 18 host-interface mutants and 45 engine and cluster mutants (the engine's 27 from v2,
+and 18 for v3: the shared pins, the program memory blocks, the start address and the
+registers), and all 142 are caught. A mutant that hangs the simulator is stopped after 15
+minutes and counts as caught.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -146,20 +182,33 @@ Writing the bus models for the protocols added with the instruction set frozen f
   request. Its time keeping, and the 1-Wire bus's, drifted when stepped in 0.2 us ticks, which
   showed up only end to end.
 
+Moving to four engines found one more:
+
+- The v3 lockstep harness only asked for a FIFO byte when the model said there was one, as the
+  real host interface does. So nothing read an empty FIFO any more, and a FIFO whose read
+  pointer moved when empty passed, which v2's tests had caught. The careless host now reads an
+  empty FIFO again.
+- A mutant that turned a register into wiring made a combinational loop, and the simulator
+  spun on it for hours. The mutation check now has a timeout, and that mutant was replaced by
+  one that simulates.
+
 ## The Tiny Tapeout flow
 
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) |
-| --- | --- | --- |
-| Program memory | 32 instructions | 64 instructions |
-| Precheck | passed | passed |
-| Setup, hold, slew, capacitance, antenna violations | none | none |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min |
+| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) | v3 |
+| --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions |
+| Precheck | passed | passed | not run yet |
+| Setup, hold, slew, capacitance, antenna violations | none | none | |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | |
+| Effective utilisation | 6.7% | 11.1% | |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | |
+
+The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
+too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.
@@ -168,9 +217,9 @@ Locally:
 
 - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
   because the template calls the top-level file `project.v`.)
-- `make synth`: Yosys maps the chip to about 4,900 generic gates and flip-flops, with a
-  longest path of 28 gates. This is a rough guide only: it uses no IHP cells and does no
-  placement or routing.
+- `make synth`: Yosys maps the chip to about 19,400 generic gates and flip-flops (v2: 4,900),
+  with a longest path of 29 gates (v2: 28). This is a rough guide only: it uses no IHP cells
+  and does no placement or routing.
 
 ## Not covered yet
 
@@ -181,5 +230,9 @@ Locally:
   has to allow for it.
 - Only the PS/2 model gives its lines a rise time. The I2C and 1-Wire models, also open drain,
   rise at once.
+- The chip does not stop the host from taking a block of program memory from a running
+  engine; `host.Layout` is what keeps programs apart. The chip model raises an error if an
+  engine runs from a block it does not own, so the tests would notice, but a host that keeps its
+  own books could get it wrong.
 - There is no driver for the demo board's RP2350 yet. `sw/pemu/host.py` builds the SPI bytes;
   sending them from MicroPython is not written.

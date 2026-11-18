@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lockstep tests: the RTL core runs side by side with the emulator.
+"""Lockstep tests: the RTL cluster runs side by side with the chip model.
 
-Both get the same program, pin inputs and host traffic. After every tick the
-engine's registers, its pins and the FIFO levels must be identical.
+The cluster is four engines, the program memory they share, the pins and the
+host's registers (src/pemu_cluster.v); the model is sw/pemu/chip.py. Both get
+the same register accesses, one per clock at most, and the same pin inputs.
+At every tick the engines' registers, the FIFO levels, the flags and the pins
+must be identical, and every register the host reads must read the same.
 
 Environment:
     PEMU_RANDOM_PROGRAMS  number of random programs (default 300)
@@ -12,12 +15,13 @@ Environment:
 import os
 import random
 import sys
+import zlib
 from collections import Counter, deque
 from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, Timer
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
@@ -36,18 +40,18 @@ from bus_models import (  # noqa: E402
     uart_line,
     uio_drive,
 )
-from pemu import onewire, swd  # noqa: E402
-from pemu import isa  # noqa: E402
+from pemu import host, isa, onewire, swd  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
+from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
-from pemu.isa import Instr, Program  # noqa: E402
+from pemu.isa import BLOCK_SIZE, NUM_BLOCKS, NUM_ENGINES, Instr, Program, relocate  # noqa: E402
 from pemu.jtag import Jtag  # noqa: E402
 from test_i2c import ADDR, REGISTER_READ  # noqa: E402
 from test_spi import mode_defines as spi_controller_mode  # noqa: E402
 from test_spi_target import mode_defines as spi_target_mode  # noqa: E402
 
-PROG_SIZE = 64  # 2**ADDR_W in tb_core.v
 STALLERS = ("wait", "pull", "peek", "push")
+RANDOM_SIZE = 64  # instructions, at most, in a random program
 
 
 def describe(ins: Instr) -> str:
@@ -59,58 +63,138 @@ def describe(ins: Instr) -> str:
     return ["jmp", "wait", "in", "out", "pin", "set"][ins.op]
 
 
-class Lockstep:
-    """A program running in the emulator and in the RTL at the same time."""
+def placement(label: str, size: int) -> tuple[int, int]:
+    """An engine and an origin for a program, different for each test but always the same for one."""
+    crc = zlib.crc32(label.encode())
+    return crc % NUM_ENGINES, (crc >> 8) % (isa.PROG_SIZE - size + 1)
 
-    def __init__(self, dut, prog: Program, coverage: Counter | None = None, label: str = ""):
+
+class Lockstep:
+    """Programs running in the chip model and in the RTL cluster at the same time.
+
+    `programs` is one program, which runs on `engine` from `origin` (both
+    chosen from the label by default), or a dict of engine -> program, which
+    are placed by host.Layout. Every block a program sits in belongs to its
+    engine; the other blocks go to random engines, which must make no difference.
+    """
+
+    def __init__(self, dut, programs, coverage: Counter | None = None, label: str = "",
+                 engine: int | None = None, origin: int | None = None):
         self.dut = dut
-        self.engine = dut.u_core.u_engine
-        self.prog = prog
-        self.emu = Emu(prog)
-        self.coverage = coverage if coverage is not None else Counter()
         self.label = label
+        self.coverage = coverage if coverage is not None else Counter()
+        rng = random.Random(label)
+        if isinstance(programs, Program):
+            auto_engine, auto_origin = placement(label, len(programs.words))
+            self.engine = auto_engine if engine is None else engine
+            prog = relocate(programs, auto_origin if origin is None else origin)
+            self.programs = {self.engine: prog}
+            owners = [rng.randrange(NUM_ENGINES) for _ in range(NUM_BLOCKS)]
+            for block in prog.blocks:
+                owners[block] = self.engine
+        else:
+            layout = host.Layout()
+            self.programs = {e: layout.place(e, prog) for e, prog in programs.items()}
+            self.engine = min(programs)
+            owners = layout.owners()
+            used = {b for prog in self.programs.values() for b in prog.blocks}
+            owners = [owner if b in used else rng.randrange(NUM_ENGINES) for b, owner in enumerate(owners)]
+        self.owners = owners
+        self.prog = self.programs[self.engine]
+        self.chip = Chip()
+        self.emu = self.chip.engines[self.engine]
+        self.engine_dut = [getattr(dut.u_cluster, "g_engine")[e].u_core for e in range(NUM_ENGINES)]
         self.ticks = 0
-        self.to_send: deque[int] = deque()  # host bytes waiting for room in the TX FIFO
-        self.received = bytearray()  # bytes the host has read back
+        self.outbox = {e: deque() for e in range(NUM_ENGINES)}  # host bytes waiting for room in a TX FIFO
+        self.inbox = {e: bytearray() for e in range(NUM_ENGINES)}  # bytes the host has read back
+        self.to_send = self.outbox[self.engine]
+        self.received = self.inbox[self.engine]
+
+    # --- register accesses, one per clock -------------------------------
+
+    async def access(self, op: tuple, sel: bool = True, careless: bool = False):
+        """One register access on the next clock edge, by the RTL and the model alike.
+
+        The host interface only takes a FIFO byte it has seen; a careless read
+        takes one anyway, and the FIFO must ignore it when it is empty.
+        """
+        dut, chip = self.dut, self.chip
+        kind, engine, reg = op[:3]
+        dut.bus_sel.value = int(sel)
+        dut.bus_engine.value = engine
+        dut.bus_reg.value = reg
+        value = None
+        if kind == "write":
+            dut.bus_wdata.value = op[3]
+            dut.bus_wr.value = 1
+        else:
+            expected = chip.read_reg(engine, reg)
+            take = reg == host.REG_FIFO and bool(chip.engines[engine].rx_fifo)
+            dut.bus_rd.value = int(take or careless)
+            await Timer(1, unit="ns")
+            actual = (int(dut.bus_rdata.value), int(dut.bus_rvalid.value))
+            assert actual == (expected, int(take)), self._where(
+                f"read of register {reg} on engine {engine}: RTL {actual}, model {(expected, int(take))}")
+        value = chip.clock(op)
+        await FallingEdge(dut.clk)
+        dut.bus_wr.value = 0
+        dut.bus_rd.value = 0
+        return value
+
+    async def idle(self, clocks: int) -> None:
+        if clocks > 0:
+            self.chip.run(clocks)
+            await ClockCycles(self.dut.clk, clocks, FallingEdge)
+
+    async def transaction(self, engine: int, reg: int, data) -> None:
+        """A run of writes with bus_sel held, as the host interface does them, then bus_sel released."""
+        for byte in data:
+            await self.access(("write", engine, reg, byte))
+            if not host.stays_put(reg):
+                reg += 1
+        # The next clock sees bus_sel low, unless another transaction follows at
+        # once; programs are written in whole instructions, so that makes no difference.
+        self.dut.bus_sel.value = 0
+        self.chip.deselect()
 
     async def reset_and_load(self) -> None:
-        dut, prog = self.dut, self.prog
-        assert len(prog.words) <= PROG_SIZE
+        dut = self.dut
         dut.rst_n.value = 0
-        dut.run.value = 0
-        dut.prog_we.value = 0
-        dut.tx_wr.value = 0
-        dut.rx_rd.value = 0
+        dut.bus_sel.value = 0
+        dut.bus_wr.value = 0
+        dut.bus_rd.value = 0
+        dut.bus_engine.value = 0
+        dut.bus_reg.value = 0
+        dut.bus_wdata.value = 0
         dut.ui_in.value = 0
         dut.uio_in.value = 0
-        dut.cfg_clkdiv.value = prog.clkdiv - 1
-        dut.cfg_msb_first.value = int(prog.msb_first)
-        dut.cfg_opendrain.value = prog.opendrain
-        dut.cfg_side_pin.value = prog.side_pin or 0
-        dut.cfg_esc_pin.value = prog.escape_pin or 0
-        dut.cfg_esc_addr.value = prog.escape_addr
-        dut.flags_clear.value = 0
-        dut.cfg_last.value = len(prog.words) - 1
         await ClockCycles(dut.clk, 2, FallingEdge)
         dut.rst_n.value = 1
-        for addr, word in enumerate(prog.words):
-            dut.prog_addr.value = addr
-            dut.prog_wdata.value = word
-            dut.prog_we.value = 1
-            await FallingEdge(dut.clk)
-        dut.prog_we.value = 0
-        await FallingEdge(dut.clk)  # the first instruction is fetched here
-        dut.run.value = 1
 
-    def send(self, data: bytes) -> None:
-        self.to_send.extend(data)
+        packed = sum(owner << (2 * b) for b, owner in enumerate(self.owners))
+        await self.transaction(0, host.REG_BLOCKS_LO, packed.to_bytes(2, "little"))
+        for engine, prog in self.programs.items():
+            words = [byte for word in prog.words for byte in word.to_bytes(2, "big")]
+            await self.transaction(0, host.REG_PROG_ADDR, [prog.origin])
+            await self.transaction(0, host.REG_PROG_DATA, words)
+            await self.transaction(engine, host.REG_CLKDIV_L, host.settings(prog))
+        assert self.chip.owners == self.owners
+        await self.transaction(0, host.REG_CTRL, host.ctrl(start=self.programs))
+        self._compare()
+
+    def send(self, data: bytes, engine: int | None = None) -> None:
+        self.outbox[self.engine if engine is None else engine].extend(data)
+
+    # --- one engine's ticks ---------------------------------------------
 
     async def tick(self, ui: int = 0, uio: int = 0, pop: bool = True, careless: bool = False, clear_flags: int = 0) -> None:
-        """Advance both by one tick, then compare them.
+        """Advance the program's engine by one tick, then compare everything.
 
-        The host writes at most one byte and reads at most one byte per tick,
-        on the tick's clock edge. It decides from the FIFO flags before that
-        edge, and what it does is visible to the program from the next tick.
+        The host makes at most one register access per clock, on the tick's
+        last clocks: a write to the TX FIFO, a read of the RX FIFO, and a
+        clear of the flags, which lands on the tick's own edge. When the tick
+        is too short for all of them, the clear comes first, and the write and
+        the read take turns. Each is decided from the FIFOs before the tick.
 
         A careless host also writes when the TX FIFO is full and reads when the
         RX FIFO is empty. Both must be ignored.
@@ -118,97 +202,114 @@ class Lockstep:
         `clear_flags` is a mask of flags the host clears on this tick. A flag
         the program sets on the same tick stays set.
         """
-        dut, emu = self.dut, self.emu
+        dut, chip, emu, e = self.dut, self.chip, self.emu, self.engine
+        clocks = self.prog.clkdiv
+        assert chip.div[e] == 0, "ticks are counted from the program's own edges"
         full = len(emu.tx_fifo) >= emu.fifo_depth
-        empty = len(emu.rx_fifo) == 0
-        push = bool(self.to_send) and not full
-        pop = pop and not empty
+        empty = not emu.rx_fifo
 
-        emu.ui_in, emu.uio_in = ui, uio
+        ops = []  # (access, what it is for)
+        if self.to_send and not full:
+            ops.append((("write", e, host.REG_FIFO, self.to_send[0]), "send"))
+        elif careless and full:
+            ops.append((("write", e, host.REG_FIFO, 0xEE), "write while full"))
+        if pop and not empty:
+            ops.append((("read", e, host.REG_FIFO), "receive"))
+        elif careless and empty:
+            ops.append((("read", e, host.REG_FIFO), "read while empty"))
+        room = clocks - (1 if clear_flags else 0)
+        if room < len(ops):  # no room for both: the read and the write take turns
+            ops = [ops[self.ticks % 2]] if room == 1 else []
+        if clear_flags:
+            ops.append((("write", e, host.REG_FLAGS, clear_flags), "clear"))
+
+        chip.ui_in, chip.uio_in = ui, uio
         dut.ui_in.value = ui
         dut.uio_in.value = uio
 
-        executing = isa.decode(prog_word(emu)) if emu.delay == 0 else None
+        executing = isa.decode(emu.fetch()) if emu.delay == 0 else None
         pc_before = emu.pc
-        emu.flags &= ~clear_flags
-        emu.tick()
+        await self.idle(clocks - len(ops))
+        for op, purpose in ops:
+            value = await self.access(op, sel=False, careless=purpose == "read while empty")
+            if purpose == "send":
+                self.to_send.popleft()
+            elif purpose == "receive":
+                self.received.append(value)
+            elif purpose != "clear":
+                self.coverage[purpose] += 1
         if executing is not None:
             self._cover(executing, pc_before)
-
-        if self.prog.clkdiv > 1:
-            await ClockCycles(dut.clk, self.prog.clkdiv - 1, FallingEdge)
-        dut.flags_clear.value = clear_flags
-        if push:
-            dut.tx_wdata.value = self.to_send[0]
-            dut.tx_wr.value = 1
-        elif careless and full:
-            dut.tx_wdata.value = 0xEE
-            dut.tx_wr.value = 1
-            self.coverage["write while full"] += 1
-        if pop:
-            assert int(dut.rx_rdata.value) == emu.rx_fifo[0], self._where("byte read by the host")
-            dut.rx_rd.value = 1
-        elif careless and empty:
-            dut.rx_rd.value = 1
-            self.coverage["read while empty"] += 1
-        await FallingEdge(dut.clk)  # the tick's rising edge is in here
-        dut.tx_wr.value = 0
-        dut.rx_rd.value = 0
-        dut.flags_clear.value = 0
-        if push:
-            emu.tx_fifo.append(self.to_send.popleft())
-        if pop:
-            self.received.append(emu.rx_fifo.popleft())
-
         self.ticks += 1
         self._compare()
 
+    # --- all engines, a clock at a time -----------------------------------
+
+    async def clock(self, ui: int | None = None, uio: int | None = None) -> None:
+        """Advance one clock. The host makes at most one access, taking turns between the engines."""
+        dut, chip = self.dut, self.chip
+        if ui is not None:
+            chip.ui_in = ui
+            dut.ui_in.value = ui
+        if uio is not None:
+            chip.uio_in = uio
+            dut.uio_in.value = uio
+        op = None
+        for turn in range(NUM_ENGINES):
+            e = (chip.clocks + turn) % NUM_ENGINES
+            engine = chip.engines[e]
+            if engine.rx_fifo:
+                op = ("read", e, host.REG_FIFO)
+            elif self.outbox[e] and len(engine.tx_fifo) < engine.fifo_depth:
+                op = ("write", e, host.REG_FIFO, self.outbox[e].popleft())
+            if op:
+                break
+        if op is None:
+            await self.idle(1)
+        elif op[0] == "read":
+            self.inbox[op[1]].append(await self.access(op, sel=False))
+        else:
+            await self.access(op, sel=False)
+        self._compare()
+
+    # --- comparing ------------------------------------------------------
+
     def _where(self, what: str) -> str:
-        return f"{self.label} tick {self.ticks}: {what}"
+        return f"{self.label} clock {self.chip.clocks}: {what}"
 
     def _compare(self) -> None:
-        emu, eng, dut = self.emu, self.engine, self.dut
-        expected = {
-            "pc": emu.pc,
-            "x": emu.x,
-            "y": emu.y,
-            "isr": emu.isr,
-            "osr": emu.osr,
-            "delay": emu.delay,
-            "uo_out": emu.uo_out,
-            "uio_out": emu.uio_out,
-            "uio_oe": emu.uio_oe,
-            "tx fifo level": len(emu.tx_fifo),
-            "rx fifo level": len(emu.rx_fifo),
-            "flags": emu.flags,
-        }
-        signals = {
-            "pc": eng.pc,
-            "x": eng.x,
-            "y": eng.y,
-            "isr": eng.isr,
-            "osr": eng.osr,
-            "delay": eng.delay,
-            "uo_out": dut.uo_out,
-            "uio_out": dut.uio_out,
-            "uio_oe": dut.uio_oe,
-            "tx fifo level": dut.tx_level,
-            "rx fifo level": dut.rx_level,
-            "flags": dut.flags,
-        }
+        chip, dut = self.chip, self.dut
+        expected = {"uo_out": chip.uo_out, "uio_out": chip.uio_out, "uio_oe": chip.uio_oe, "summary": chip.summary()}
+        signals = {"uo_out": dut.uo_out, "uio_out": dut.uio_out, "uio_oe": dut.uio_oe, "summary": dut.summary}
+        for e, emu in enumerate(chip.engines):
+            core = self.engine_dut[e]
+            if chip.running[e]:
+                eng = core.u_engine
+                for name in ("pc", "x", "y", "isr", "osr", "delay"):
+                    expected[f"{name}[{e}]"] = getattr(emu, name)
+                    signals[f"{name}[{e}]"] = getattr(eng, name)
+            if chip.running[e] or e == self.engine:
+                expected[f"tx fifo level[{e}]"] = len(emu.tx_fifo)
+                expected[f"rx fifo level[{e}]"] = len(emu.rx_fifo)
+                expected[f"flags[{e}]"] = emu.flags
+                signals[f"tx fifo level[{e}]"] = core.u_tx_fifo.count
+                signals[f"rx fifo level[{e}]"] = core.u_rx_fifo.count
+                signals[f"flags[{e}]"] = core.flags
         actual = {name: str(sig.value) for name, sig in signals.items()}
         wrong = [
-            f"{name}: emulator {expected[name]:#x}, RTL {actual[name]}"
+            f"{name}: model {expected[name]:#x}, RTL {actual[name]}"
             for name in expected
             if not actual[name].isdigit() or int(actual[name], 2) != expected[name]
         ]
         if wrong:
-            words = " ".join(f"{w:04x}" for w in self.prog.words)
-            raise AssertionError(self._where("RTL differs from the emulator\n  " + "\n  ".join(wrong))
-                                 + f"\n  program: {words}\n  settings: {self.prog}")
+            progs = "\n  ".join(
+                f"engine {e} at {p.origin}: {' '.join(f'{w:04x}' for w in p.words)} {p}" for e, p in self.programs.items()
+            )
+            raise AssertionError(self._where("RTL differs from the model\n  " + "\n  ".join(wrong)) + "\n  " + progs)
 
     def _cover(self, ins: Instr, pc_before: int) -> None:
-        emu, cover, size = self.emu, self.coverage, len(self.prog.words)
+        emu, cover = self.emu, self.coverage
+        size = len(self.prog.words)
         name = describe(ins)
         cover[name] += 1
         stalled = name in STALLERS and size > 1 and emu.pc == pc_before
@@ -218,19 +319,18 @@ class Lockstep:
             cover["wait escaped"] += 1
         if ins.op == isa.OP_JMP:
             cond = "pin" if ins.cond & isa.COND_PIN else isa.CONDS[ins.cond]
-            if ins.arg != (pc_before + 1) % size:  # otherwise taken and not taken look alike
+            fall_through = emu.start if pc_before == emu.last else pc_before + 1
+            if ins.arg != fall_through:  # otherwise taken and not taken look alike
                 cover[f"jmp {cond} {'taken' if emu.pc == ins.arg else 'not taken'}"] += 1
             return
+        if pc_before == emu.last and emu.pc == emu.start and size > 1 and not stalled:
+            cover["wrap to the start"] += 1
         if ins.side:
             cover["side " + isa.LEVELS[ins.side - 1] + (" while stalled" if stalled else "")] += 1
         if ins.op in (isa.OP_OUT, isa.OP_PIN):
             pin = ins.arg & 0xF
             if pin >= 8 and (self.prog.opendrain >> (pin - 8)) & 1:
                 cover["open-drain write"] += 1
-
-
-def prog_word(emu: Emu) -> int:
-    return emu.prog.words[emu.pc]
 
 
 def start_clock(dut) -> None:
@@ -453,13 +553,13 @@ REQUIRED = (
         for way in ("taken", "not taken")
     ]
     + ["side low", "side high", "side low while stalled", "side high while stalled", "open-drain write"]
-    + ["write while full", "read while empty", "flag cleared by the host"]
+    + ["write while full", "read while empty", "flag cleared by the host", "wrap to the start"]
 )
 
 
 def random_program(rng: random.Random) -> Program:
     """A program of random valid instructions, including the bits that instructions ignore."""
-    size = rng.randint(1, PROG_SIZE)
+    size = rng.randint(1, RANDOM_SIZE)
     words = []
     for _ in range(size):
         op = rng.choices(
@@ -497,11 +597,13 @@ async def test_random_programs(dut):
 
     for index in range(count):
         rng = random.Random(f"{seed}/{index}")
-        ls = Lockstep(dut, random_program(rng), coverage, label=f"random program {index} (PEMU_SEED={seed})")
+        prog = random_program(rng)
+        ls = Lockstep(dut, prog, coverage, label=f"random program {index} (PEMU_SEED={seed})",
+                      engine=rng.randrange(NUM_ENGINES), origin=rng.randrange(isa.PROG_SIZE - len(prog.words) + 1))
         await ls.reset_and_load()
         # Each program gets its own kind of host and pins: eager or slow to
         # write, eager or slow to read, pins that change often or rarely.
-        write_rate = rng.choice([0.0, 0.05, 0.4, 1.0])
+        write_rate = rng.choice([0.0, 0.02, 0.05, 0.4, 1.0])
         read_rate = rng.choice([0.02, 0.5, 1.0])
         pin_rate = rng.choice([0.1, 1.0])
         careless_rate = rng.choice([0.0, 0.0, 0.3])
@@ -583,3 +685,88 @@ async def test_i2c_target(dut, clkdiv):
         await ls.tick(uio=(scl << 2) | (sda << 3))
     assert bytes(ls.received) == b"\x20\x55"
     assert not ls.to_send and not ls.emu.tx_fifo, "both bytes were read by the controller"
+
+
+# --- several engines at once ---------------------------------------------------
+
+
+@cocotb.test()
+async def test_random_programs_on_four_engines(dut):
+    """Four random programs at once, on shared pins, with a host feeding all of them."""
+    start_clock(dut)
+    seed = os.environ.get("PEMU_SEED", "1")
+    count = max(1, int(os.environ.get("PEMU_RANDOM_PROGRAMS", "300")) // 10)
+    coverage: Counter = Counter()
+    for index in range(count):
+        rng = random.Random(f"{seed}/four/{index}")
+        programs = {e: random_program(rng) for e in range(NUM_ENGINES)}
+        ls = Lockstep(dut, programs, label=f"four random programs {index} (PEMU_SEED={seed})")
+        await ls.reset_and_load()
+        ui = uio = 0
+        for _ in range(300):
+            for e in range(NUM_ENGINES):
+                if len(ls.outbox[e]) < 2 and rng.random() < 0.1:
+                    ls.send(bytes([rng.randrange(256)]), engine=e)
+            if rng.random() < 0.2:
+                ui, uio = rng.randrange(256), rng.randrange(256)
+            await ls.clock(ui, uio)
+            engines = ls.chip.engines
+            for name, bits in (("uo", [e.uo_out for e in engines]), ("uio", [e.uio_oe for e in engines])):
+                if any(a & b for i, a in enumerate(bits) for b in bits[i + 1 :]):
+                    coverage[f"two engines drive one {name} pin"] += 1
+            if any(e.uio_oe & e.uio_out & other.uio_oe & ~other.uio_out for e in engines for other in engines):
+                coverage["a uio pin driven high and low at once"] += 1
+    dut._log.info("%d sets of four random programs: %s", count, dict(coverage))
+    assert all(coverage[name] >= 50 for name in (
+        "two engines drive one uo pin", "two engines drive one uio pin", "a uio pin driven high and low at once"))
+
+
+@cocotb.test()
+async def test_i2c_controller_and_target_on_one_chip(dut):
+    """The I2C controller and target firmware talking to each other through the chip's own pins."""
+    start_clock(dut)
+    controller = load("i2c_controller.s", 10)
+    ls = Lockstep(dut, {0: controller, 1: load("i2c_target.s", None)}, label="i2c pair")
+    await ls.reset_and_load()
+    ls.send(b"\xc3\x3c", engine=1)  # the target's answers to a read
+    from test_i2c_target import read, write, WRITE
+
+    frames = write(WRITE, b"\x20\x55", stop=False) + read(2)
+    ls.send(b"".join(bytes([flags, data]) for data, flags in frames), engine=0)
+    for _ in range(40000):
+        await ls.clock(uio=0xFF)  # pull-ups
+        assert not ls.chip.uio_oe & ls.chip.uio_out & 0b1100, "nothing may drive an I2C line high"
+        if len(ls.inbox[0]) == 2 * len(frames):
+            break
+    assert bytes(ls.inbox[1]) == b"\x20\x55"
+    assert bytes(ls.inbox[0][0::2]) == bytes([WRITE, 0x20, 0x55, WRITE | 1, 0xC3, 0x3C])
+
+
+@cocotb.test()
+async def test_four_protocols_at_once(dut):
+    """UART out and back in, an SPI controller and WS2812 LEDs, each on its own engine."""
+    start_clock(dut)
+    uart_tx, uart_rx = load("uart_tx.s", 6), load("uart_rx.s", 6)
+    spi, leds = load("spi_controller.s", 2), load("ws2812.s", None)
+    ls = Lockstep(dut, {0: uart_tx, 1: uart_rx, 2: spi, 3: leds}, label="four protocols")
+    await ls.reset_and_load()
+    target = SpiTarget(b"\xa0\xa1")
+    chain = Ws2812Chain(1, tick_ns=20)
+    ls.send(b"Hi", engine=0)
+    ls.send(b"\x01\x9f\x00", engine=2)
+    ls.send(b"\x12\x34\x56", engine=3)
+    ui = uio = 0
+    for _ in range(8000):
+        await ls.clock(ui, uio)
+        chip = ls.chip
+        ui = ((chip.uo_out >> 4) & 1) << 3  # UART TX looped back to UART RX
+        cs = uio_drive(chip, 0)
+        sck = uio_drive(chip, 3)
+        target.step(1 if cs is None else cs, sck or 0, uio_drive(chip, 1) or 0)
+        uio = target.miso << 2
+        chain.step(chip.uo_out & 1)
+    # The receiver starts with the transmitter, so it sees the line rise from low first.
+    assert bytes(ls.inbox[1]).endswith(b"Hi")
+    assert bytes(ls.inbox[2]) == b"\xa0\xa1"
+    assert target.transactions == [b"\x9f\x00"]
+    assert chain.colours == [(0x12, 0x34, 0x56)]

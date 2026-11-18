@@ -3,7 +3,7 @@
 
 VENV := $(CURDIR)/.venv/bin
 
-SOURCES := project.v pemu_host.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
+SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
 
 .PHONY: test test-sw test-rtl mutation lint synth clean
 
@@ -13,8 +13,8 @@ test: test-sw test-rtl
 test-sw:
 	cd sw && $(VENV)/python -m pytest -q tests
 
-# cocotb RTL simulation (Icarus Verilog): the chip top level, then the core
-# in lockstep with the emulator
+# cocotb RTL simulation (Icarus Verilog): the chip top level, then the four
+# engines in lockstep with the chip model
 test-rtl:
 	PATH="$(VENV):$$PATH" $(MAKE) -C test -B
 	cd test && $(VENV)/python -m cocotb_tools.check_results results.xml
@@ -41,4 +41,4 @@ synth:
 
 clean:
 	rm -rf test/sim_build test/results.xml test/tb.fst test/__pycache__
-	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_core.fst
+	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_cluster.fst

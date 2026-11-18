@@ -1,4 +1,4 @@
-# Instruction set notes: from v0 to v2
+# Instruction set notes: from v0 to v3
 
 The instruction set is being designed by writing real protocols against the emulator and fixing
 what gets in the way. Each round leaves the instruction set alone while the programs are
@@ -8,9 +8,11 @@ written, so the gaps show, and then fixes what was found:
   controller were written for it.
 - **v1** answered what those three found. A UART receiver, an SPI target and an I2C target
   were then written for v1.
-- **v2** (`sw/pemu/isa.py`) answers what those found. It is now frozen, and new protocols are
-  written against it unchanged, to show what it can do without new hardware (see "v2, frozen"
-  below).
+- **v2** answers what those found. It was then frozen, and six more protocols were written
+  against it unchanged, to show what it can do without new hardware (see "v2, frozen" below).
+- **v3** (`sw/pemu/isa.py`) spends the area v2 left unused on what those protocols ran short
+  of: it runs the v2 instructions on four engines that share 256 instructions of program
+  memory and the pins (see "v3: four engines" below).
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -276,7 +278,7 @@ datasheet's 150 ns tolerance. At 60 MHz with .clkdiv 7 it still is.
 *What made it fit:* every bit must be exactly 10 ticks, the last bit of a byte included, but
 fetching the next byte (`pull`, `set x`) takes two ticks and a jump back takes a third. The
 eighth bit is written out after the loop and is the last instruction of the program, so the pc
-wraps to `pull` at address 0 with no jump. The `pull` and `set` there are the eighth bit's
+wraps to `pull`, the first, with no jump. The `pull` and `set` there are the eighth bit's
 low time.
 
 *What it costs:* the host must keep the FIFO from running dry within a frame. A byte lasts
@@ -359,31 +361,109 @@ The pressure points, in the order they bit:
 
 None stopped a protocol. All of them point at where the spare area should go.
 
+## v3: four engines
+
+v2 used about 12% of the chip's area, and the protocols written against it ran out of program
+memory first (the PS/2 host takes 63 of 64 instructions). v3 spends the area on memory and on
+more engines, and leaves the instructions alone: a v2 program runs on any v3 engine unchanged.
+
+| | v2 | v3 |
+| --- | --- | --- |
+| Engines | 1 | 4, each with its own registers, FIFOs, flags and settings |
+| Program memory | 64 instructions | 256, in eight blocks of 32 that the host gives to engines |
+| Where a program sits | from address 0 | anywhere; the pc starts at `START` and wraps back to it |
+| Pins | one engine's | shared by all four |
+| Host registers | 13 | 11 per engine, 6 for the chip; the command byte names the engine |
+| Instructions | | unchanged |
+| Size (Yosys, generic gates) | 4,900 cells | 19,400 cells |
+
+### Why blocks, and not one shared memory
+
+Program memory is flip-flops, and a read port on flip-flop memory is a multiplexer over every
+word. Four engines that can each read any of 256 instructions need four such ports. Yosys
+estimates, in generic gates:
+
+| Instructions | 1 read port | 2 read ports | 4 read ports |
+| --- | --- | --- | --- |
+| 64 | 2,700 | 4,300 | 7,600 |
+| 128 | 6,200 | 9,800 | 17,800 |
+| 256 | 12,500 | 20,700 | 36,500 |
+
+Four ports on 256 instructions would cost more than the whole 8x4 budget of about 32,000 cells.
+Eight blocks of 32, each with one read port used by the engine that owns it, cost about the same
+as a single port on 256 instructions. Any engine can still have any number of whole blocks: four
+engines of up to 64 instructions, one of 256, or anything between.
+
+The price is that two engines cannot run the same copy of a program, and that a program takes
+whole blocks. Neither has mattered: the largest program is 63 instructions, all eleven programs
+together are 275, and running one program twice only needs a second copy (one test runs the UART
+transmitter on two engines at two speeds).
+
+Time-sharing one read port between the engines would have been cheaper again, but then each
+engine could run at most every fourth clock, and the SPI target runs at one clock per tick.
+
+### Placing a program
+
+Jump targets stay absolute. The host moves a program when it places it (`isa.relocate`), adding
+the program's address to every jump target and to the escape address. Jumps relative to the
+start would have needed an adder between the pc and the next fetch, the chip's longest path.
+
+`host.Layout` gives each engine's program a run of free blocks. The chip does not check that a
+block is free: the host keeps that bookkeeping. What the chip does check is that an instruction
+only goes into a block whose engine is halted, and that an engine's settings only change while
+it is halted. That is what lets the host load one engine while the others keep running, without
+being able to corrupt them.
+
+### Shared pins
+
+No register says which engine owns which pin. Outputs are combined: an output is high if any
+engine drives it high, a `uio` pin is driven if any engine drives it, and an open-drain pin is
+low if any engine pulls it low. So programs keep to their own pins (a define moves them), and
+two engines on one open-drain line behave like two devices on one bus.
+
+Every engine reads the pins as the chip drives them, not through the input synchroniser, so one
+engine sees another's output on the next clock. That turned out to be the most useful part of
+v3 for testing: the I2C controller and target firmware run on two engines and talk over the
+chip's own SCL and SDA, with nothing outside but pull-ups, and so do the SPI controller and
+target in all four modes. The firmware checks itself on real silicon with no other hardware.
+
+### What four engines needed from the instruction set: nothing yet
+
+| Test (`sw/tests/test_multi.py`) | Engines | What it shows |
+| --- | --- | --- |
+| Four protocols side by side | UART TX, UART RX, SPI controller, WS2812 | four clock dividers, four FIFOs and shared pins at once; UART TX is looped back to UART RX |
+| One program on two engines | UART TX twice | the same source on two pins at two speeds |
+| I2C controller and target on one chip | 2 | engines sharing open-drain lines |
+| SPI controller and target on one chip, all modes | 2 | one engine's clock is another engine's input |
+
+None of them needed an instruction-set change. What v3 does not have, because no program has
+needed it yet: a way for one engine to hand bytes to another without the host (FIFO chaining,
+for a bridge such as UART to SPI), and a way to wait for another engine other than through a
+pin. Low-speed USB, which needs a receiver and a transmitter sharing two lines, is the next
+test of that.
+
+### What v3 costs
+
+About 19,400 generic cells against v2's 4,900, most of it the program memory. v2 came out at
+11.1% of the 8x4 area in the Tiny Tapeout flow; at the same ratio v3 is about 44%. The longest
+path grew from 28 to 29 gates: the block an engine fetches from is chosen by a two-bit owner,
+and the instruction it gets is chosen by the block of its pc. v3 has not been through the flow
+yet, so placement, routing and timing are still to be confirmed.
+
 ## Still open
 
-- Program memory depth, and whether it is built from flip-flops or an SRAM macro. The RTL
-  uses 64 instructions of flip-flops. A rough Yosys estimate of the v2 core (engine, FIFOs and
-  program memory, in generic gates) at each depth:
-
-  | Instructions | Cells |
-  | --- | --- |
-  | 32 | 3,000 |
-  | 64 | 4,300 |
-  | 128 | 7,600 |
-
-  The whole chip at 64 instructions is about 4,900 cells, against a budget of roughly 32,000
-  for 8x4 tiles. Flip-flop memory dominates as it grows, which is the case for an SRAM macro
-  beyond this.
-- What to spend the spare area on: more program memory, more engines, or helper units.
+- Whether v3 places, routes and meets timing in the Tiny Tapeout flow at about half the area.
+  If routing is tight, latches instead of flip-flops for program memory would roughly halve the
+  storage.
+- Engine to engine: FIFO chaining and waiting on another engine, if a program needs them.
 - Opcode 7 and most of the `misc` sub-opcodes are free. Candidates: CRC and clock-recovery
   helpers for USB and Ethernet.
-- Several engines sharing one program memory, so protocols can run at the same time.
 
 ## Settled while writing the RTL
 
 - **`clkdiv` is 16 bits** (1-65536 clocks per tick), which reaches 300 baud at 50 MHz.
-- **The program length is a setting.** The pc wraps to 0 after the last instruction, so the
-  engine needs that address.
+- **The program length is a setting.** The pc wraps after the last instruction, so the engine
+  needs that address. In v3 it wraps to the program's start (`START`) rather than to 0.
 - **The program memory has a synchronous read**, like an SRAM macro. The engine fetches the
   next instruction as the current one completes, so a macro can replace the flip-flops later.
 - **Pin inputs are synchronised outside the engine.** The engine matches the emulator exactly;
@@ -393,17 +473,28 @@ None stopped a protocol. All of them point at where the spare area should go.
   rejects it.
 - **The flags live beside the FIFOs**, not in the engine. A flag that the program sets on the
   same clock the host clears it stays set.
+- **In v3 the registers live with what they control.** The SPI interface (`pemu_host.v`) only
+  turns bytes into register accesses; each engine's settings, FIFOs and flags are in its core
+  (`pemu_core.v`), and the run bits, block owners and program address are in the cluster
+  (`pemu_cluster.v`). So the lockstep tests drive the same registers the host does, without SPI.
 
 ## Things the RTL must match
 
-`test/engine` checks all of these by running the RTL in lockstep with the emulator.
-
+`test/engine` checks all of these by running the RTL in lockstep with the chip model.
 
 - Within a tick, pins are read before anything is written. `in SDA side low` samples the level
   from before the clock falls.
 - A side-set takes effect on the first tick of its instruction, even if the instruction stalls.
-- Reading a `uio` pin that the engine is driving returns the driven level, not the pad.
+- Reading a `uio` pin that any engine is driving returns the driven level, not the pad.
 - `jmp xdec` and `jmp ydec` decrement even when the jump is not taken, so the register reads
   `0xFF` after a loop.
 - A `wait` whose pin is at its level completes, even if the escape pin is at its level too.
   A `wait` that escapes skips its delay.
+- Within a clock every engine reads the pins as they were before it, so an engine sees what
+  another drives on the next clock, never the same one.
+- A halted engine is held in reset: its pc sits at `START` and its outputs are released. It
+  runs its first instruction on the clock after the host starts it, ticking on the last clock
+  of each tick from then on.
+- A register access lands on a clock edge, decided from the state before it: a write to a TX
+  FIFO that is full before the edge is dropped, even if the program takes a byte on that edge,
+  and a read takes the byte that was there before the edge.

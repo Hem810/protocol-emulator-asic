@@ -12,6 +12,7 @@ mutant.
 """
 
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RTL = [
     ("pemu_engine.v", "cfg_msb_first ? osr[7] : osr[0]", "cfg_msb_first ? osr[0] : osr[7]",
      "OUT takes the wrong end of the OSR"),
-    ("pemu_engine.v", "{isr[6:0], pin_level} : {pin_level, isr[7:1]}", "{pin_level, isr[7:1]} : {pin_level, isr[7:1]}",
+    ("pemu_engine.v", "{isr[6:0], in_bit} : {in_bit, isr[7:1]}", "{in_bit, isr[7:1]} : {in_bit, isr[7:1]}",
      "IN ignores the shift direction"),
     ("pemu_engine.v", "wire side_en = exec &&", "wire side_en = done &&",
      "side-set is skipped while stalled"),
@@ -48,11 +49,15 @@ RTL = [
      "peek removes the byte from the FIFO"),
     ("pemu_engine.v", "(done && is_flag) ? (4'd1 << arg[1:0]) : 4'd0;", "(done && is_flag) ? 4'd1 : 4'd0;",
      "flag always sets flag 0"),
-    ("pemu_engine.v", "(pc == cfg_last) ? {ADDR_W{1'b0}} : pc + 1'b1", "pc + 1'b1",
+    ("pemu_engine.v", "(pc == cfg_last) ? cfg_start : pc + 1'b1", "pc + 1'b1",
      "pc does not wrap after the last instruction"),
-    ("pemu_engine.v", "{(uio_oe & uio_out) | (~uio_oe & uio_in), ui_in}", "{uio_in, ui_in}",
-     "a driven pin reads the pad, not the driven level"),
-    ("pemu_engine.v", "(pin_level != arg[7])", "(pin_level == arg[7])",
+    ("pemu_engine.v", "(pc == cfg_last) ? cfg_start : pc + 1'b1", "(pc == cfg_last) ? 8'd0 : pc + 1'b1",
+     "pc wraps to 0, not to the start"),
+    ("pemu_engine.v", "      pc      <= cfg_start;", "      pc      <= 8'd0;",
+     "a halted engine's pc is not at its start"),
+    ("pemu_engine.v", "assign fetch_addr = run ? pc_next : cfg_start;", "assign fetch_addr = run ? pc_next : 8'd0;",
+     "the first instruction is fetched from 0"),
+    ("pemu_engine.v", "(in_bit != arg[7])", "(in_bit == arg[7])",
      "wait polarity inverted"),
     ("pemu_engine.v", "wr_value = !written[pin];", "wr_value = !level[pin];",
      "toggle flips the level read, not the level written"),
@@ -72,42 +77,77 @@ RTL = [
      "FIFO holds three entries, not four"),
     ("pemu_fifo.v", "if (do_rd) rptr <= rptr + 2'd1;", "if (rd) rptr <= rptr + 2'd1;",
      "FIFO read pointer moves when empty"),
+    # --- v3: the cluster around the engines
+    ("pemu_cluster.v", "{(oe_any & high_any) | (~oe_any & uio_in), ui_in}", "{uio_in, ui_in}",
+     "a driven pin reads the pad, not the driven level"),
+    ("pemu_cluster.v", "uo_any   = uo_any | core_uo[8*i+:8];", "uo_any   = core_uo[8*i+:8];",
+     "only the last engine drives the outputs"),
+    ("pemu_cluster.v", "oe_any   = oe_any | core_uio_oe[8*i+:8];", "oe_any   = core_uio_oe[8*i+:8];",
+     "only the last engine drives the uio pins"),
+    ("pemu_cluster.v", "high_any = high_any | (core_uio_out[8*i+:8] & core_uio_oe[8*i+:8]);",
+     "high_any = high_any | core_uio_out[8*i+:8];", "a pin an engine does not drive can still be pulled high"),
+    ("pemu_cluster.v", ".raddr(fetch_addr[8*own+:5]),", ".raddr(fetch_addr[0+:5]),",
+     "every block is read at engine 0's address"),
+    ("pemu_cluster.v", "assign instr[16*e+:16] = block_rdata[16*block+:16];", "assign instr[16*e+:16] = block_rdata[16*e+:16];",
+     "each engine runs from the block with its own number"),
+    ("pemu_cluster.v", "always @(posedge clk) block <= fetch_addr[8*e+5+:3];", "always @(posedge clk) block <= fetch_addr[8*e+4+:3];",
+     "an engine picks its block from the wrong address bits"),
+    ("pemu_cluster.v", "REG_BLOCKS_HI: owner[15:8] <= bus_wdata;", "REG_BLOCKS_HI: ;",
+     "blocks 4-7 stay with engine 0"),
+    ("pemu_cluster.v", ".wdata({prog_hi, bus_wdata}),", ".wdata({bus_wdata, prog_hi}),",
+     "instruction bytes swapped"),
+    ("pemu_cluster.v", "              if (prog_we) prog_addr <= prog_addr + 8'd1;\n", "",
+     "the program address never advances"),
+    ("pemu_cluster.v", "assign bus_rvalid = engine_reg && bus_reg[3:0] == REG_FIFO[3:0] && rx_ready[bus_engine];",
+     "assign bus_rvalid = engine_reg && bus_reg[3:0] == REG_FIFO[3:0] && rx_ready[0];",
+     "a FIFO read is judged by engine 0's FIFO"),
+    ("pemu_cluster.v", "assign summary    = {flagged, rx_ready};", "assign summary    = {rx_ready, flagged};",
+     "SUMMARY has its halves swapped"),
+    ("pemu_core.v", "REG_ESC_ADDR:  cfg_esc_addr <= wdata;", "REG_ESC_ADDR:  ;",
+     "the escape address is never set"),
+    ("pemu_core.v", "REG_START:     cfg_start <= wdata;", "REG_START:     ;",
+     "the start address is never set"),
+    ("pemu_core.v", "REG_FIFO:      rdata = rx_empty ? 8'h00 : rx_head;", "REG_FIFO:      rdata = rx_head;",
+     "an empty RX FIFO returns stale data"),
+    ("pemu_core.v", "wire [3:0] flags_clear = (wr && reg_addr == REG_FLAGS) ? wdata[3:0] : 4'd0;",
+     "wire [3:0] flags_clear = 4'd0;", "flags cannot be cleared"),
 ]
 
 HOST = [
-    ("pemu_host.v", "wire [7:0] status = {run, rx_level, |flags, tx_level};",
-     "wire [7:0] status = {run, tx_level, |flags, rx_level};", "STATUS has the FIFO levels swapped"),
-    ("pemu_host.v", "wire [7:0] status = {run, rx_level, |flags, tx_level};",
-     "wire [7:0] status = {run, rx_level, 1'b0, tx_level};", "STATUS does not show that a flag is set"),
-    ("pemu_host.v", "assign flags_clear = (wr && (addr == REG_FLAGS)) ? byte_in[3:0] : 4'd0;",
-     "assign flags_clear = 4'd0;", "flags cannot be cleared one by one"),
-    ("pemu_core.v", "if (!rst_n || fifo_clear) flags <= 4'd0;", "if (!rst_n) flags <= 4'd0;",
-     "CTRL clear leaves the flags set"),
-    ("pemu_host.v", "REG_ESC_ADDR: if (!run) cfg_esc_addr <= byte_in[ADDR_W-1:0];", "REG_ESC_ADDR: ;",
-     "the escape address is never set"),
-    ("pemu_host.v", "      if (xfer_start) sh_out <= status;\n", "", "no STATUS during the command byte"),
+    ("pemu_core.v", "REG_STATUS:    rdata = {run, rx_level, flagged, tx_level};",
+     "REG_STATUS:    rdata = {run, tx_level, flagged, rx_level};", "STATUS has the FIFO levels swapped"),
+    ("pemu_core.v", "REG_STATUS:    rdata = {run, rx_level, flagged, tx_level};",
+     "REG_STATUS:    rdata = {run, rx_level, 1'b0, tx_level};", "STATUS does not show that a flag is set"),
+    ("pemu_core.v", "if (!rst_n || clear) flags <= 4'd0;", "if (!rst_n) flags <= 4'd0;",
+     "CLEAR leaves the flags set"),
+    ("pemu_core.v", ".clear(clear),\n      .wr   (wr && reg_addr == REG_FIFO),", ".clear(1'b0),\n      .wr   (wr && reg_addr == REG_FIFO),",
+     "the TX FIFO ignores CLEAR"),
+    ("pemu_core.v", "end else if (wr && !run) begin", "end else if (wr) begin",
+     "a setting can change while its engine runs"),
+    ("pemu_cluster.v", "? bus_wdata[ENGINES-1:0] : {ENGINES{1'b0}};", "? {ENGINES{1'b1}} : {ENGINES{1'b0}};",
+     "CLEAR empties every engine's FIFOs"),
+    ("pemu_cluster.v", "REG_CTRL: run <= (run & ~bus_wdata[7:4]) | (bus_wdata[3:0] & bus_wdata[7:4]);",
+     "REG_CTRL: run <= bus_wdata[3:0];", "CTRL changes engines it does not name"),
+    ("pemu_cluster.v", "REG_CTRL: run <= (run & ~bus_wdata[7:4]) | (bus_wdata[3:0] & bus_wdata[7:4]);",
+     "REG_CTRL: run <= run | bus_wdata[3:0];", "an engine cannot be halted"),
+    ("pemu_cluster.v", "&& have_hi && !run[prog_owner];", "&& have_hi;",
+     "a running engine's program can be overwritten"),
+    ("pemu_cluster.v", "wire [1:0] prog_owner = owner[2*prog_block+:2];", "wire [1:0] prog_owner = 2'd0;",
+     "only engine 0's blocks are protected"),
+    ("pemu_cluster.v", "      if (!bus_sel) have_hi <= 1'b0;\n", "",
+     "half an instruction carries over to the next transaction"),
+    ("pemu_host.v", "      if (xfer_start) sh_out <= summary;\n", "", "no SUMMARY during the command byte"),
     ("pemu_host.v", "      if (sck_fall) begin\n        if (bit_cnt == 3'd0) begin",
      "      if (sck_rise) begin\n        if (bit_cnt == 3'd0) begin", "MISO changes on the rising edge"),
     ("pemu_host.v", "    end else if (!selected) begin\n      bit_cnt  <= 3'd0;\n",
      "    end else if (!selected) begin\n", "an aborted transaction misaligns the next one"),
-    ("pemu_host.v", "end else if (addr < REG_PROG_DATA) begin", "end else if (1'b0) begin",
+    ("pemu_host.v", "end else if (bus_reg != REG_FIFO && bus_reg < REG_PROG_DATA) begin", "end else if (1'b0) begin",
      "the register number never advances"),
-    ("pemu_host.v", "assign prog_wdata = {prog_hi, byte_in};", "assign prog_wdata = {byte_in, prog_hi};",
-     "instruction bytes swapped"),
-    ("pemu_host.v", "have_hi <= 1'b0;\n              if (!run) prog_addr <= prog_addr + 1'b1;", "have_hi <= 1'b0;",
-     "the program address never advances"),
-    ("pemu_host.v", "&& have_hi && !run;", "&& have_hi;", "the program can change while running"),
-    ("pemu_host.v", "REG_CLKDIV_L: if (!run) cfg_clkdiv[7:0] <= byte_in;", "REG_CLKDIV_L: cfg_clkdiv[7:0] <= byte_in;",
-     "a setting can change while running"),
-    ("pemu_host.v", "REG_CTRL: run <= byte_in[0];", "REG_CTRL: run <= 1'b1;", "the engine cannot be halted"),
-    ("pemu_host.v", "&& (addr == REG_CTRL) && byte_in[1];", "&& (addr == REG_CTRL) && 1'b0;",
-     "the FIFO clear bit does nothing"),
-    ("pemu_core.v", ".clear(fifo_clear),\n      .wr   (tx_wr),", ".clear(1'b0),\n      .wr   (tx_wr),",
-     "the TX FIFO ignores clear"),
-    ("pemu_host.v", "&& (addr == REG_FIFO) && rd_valid;", "&& (addr == REG_FIFO);",
+    ("pemu_host.v", "end else if (bus_reg != REG_FIFO && bus_reg < REG_PROG_DATA) begin",
+     "end else if (bus_reg < REG_PROG_DATA) begin", "FIFO does not stay put"),
+    ("pemu_host.v", "bus_engine <= byte_in[6:5];", "bus_engine <= 2'd0;", "the engine bits are ignored"),
+    ("pemu_host.v", "assign bus_rd    = data_done && is_read && rd_valid;", "assign bus_rd    = data_done && is_read;",
      "takes an RX byte the host never saw"),
-    ("pemu_host.v", "REG_FIFO:      rdata = rx_has_data ? rx_rdata : 8'h00;", "REG_FIFO:      rdata = rx_rdata;",
-     "an empty RX FIFO returns stale data"),
 ]
 
 FIRMWARE = [
@@ -234,10 +274,24 @@ FIRMWARE = [
 ]
 
 
+TIMEOUT = 15 * 60  # seconds; a full run of either cocotb suite takes about a minute
+
+
 def cocotb_tests_pass(directory: Path) -> bool:
+    """Run a cocotb suite. A mutant that hangs the simulator (a combinational loop
+    spins Icarus forever) is stopped after TIMEOUT and counts as caught."""
     env = dict(os.environ, PATH=f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
-    result = subprocess.run(["make", "-C", str(directory), "-B"], capture_output=True, text=True, env=env)
-    return result.returncode == 0 and " FAIL=0 " in result.stdout
+    # In its own process group, so that a timeout stops the simulator too, not just make.
+    proc = subprocess.Popen(["make", "-C", str(directory), "-B"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, env=env, start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        print("          (the simulation hung and was stopped)", flush=True)
+        return False
+    return proc.returncode == 0 and " FAIL=0 " in out
 
 
 def rtl_tests_pass() -> bool:

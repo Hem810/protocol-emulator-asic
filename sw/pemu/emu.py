@@ -1,6 +1,8 @@
-"""Tick-accurate emulator for ISA v2. See isa.py for the instruction set.
+"""Tick-accurate emulator for one engine. See isa.py for the instruction set.
 
 This is the golden model: the RTL engine should match it tick for tick.
+`Emu(prog)` runs one program on its own; pemu.chip.Chip runs four engines
+that share program memory and pins, the way the chip does.
 """
 
 from collections import deque
@@ -10,20 +12,41 @@ from .isa import Instr, Program
 
 
 class Emu:
-    def __init__(self, prog: Program, fifo_depth: int = 4):
-        if not prog.words:
-            raise ValueError("empty program")
-        self.prog = prog
+    def __init__(self, prog: Program, fifo_depth: int = 4, memory: list | None = None):
+        """`memory` is program memory shared with other engines; by default the engine has its own,
+        holding just `prog`."""
+        if memory is None:
+            if not prog.words:
+                raise ValueError("empty program")
+            if prog.last >= isa.PROG_SIZE:
+                raise ValueError(f"the program ends at {prog.last}, past the end of program memory")
+            memory = [None] * isa.PROG_SIZE
+            memory[prog.origin : prog.last + 1] = prog.words
+        self.memory = memory
+        self.prog = prog  # the settings; the instructions are in memory
+        self.start = prog.origin
+        self.last = prog.last
         self.fifo_depth = fifo_depth
         self.tx_fifo: deque[int] = deque()  # host -> engine
         self.rx_fifo: deque[int] = deque()  # engine -> host
         # Pin inputs, driven by the test bench.
         self.ui_in = 0
         self.uio_in = 0
+        # The pins as the whole chip drives them, set by Chip before each tick;
+        # None while the engine runs on its own.
+        self.levels: int | None = None
         self.reset()
 
     def reset(self):
-        self.pc = 0
+        """Reset the engine and empty its FIFOs and flags."""
+        self.halt()
+        self.flags = 0  # sticky bits set by FLAG; the host reads and clears them
+        self.tx_fifo.clear()
+        self.rx_fifo.clear()
+
+    def halt(self):
+        """Reset the engine: registers, pc and outputs. The FIFOs and flags stay."""
+        self.pc = self.start
         self.x = self.y = 0
         self.isr = self.osr = 0
         self.delay = 0
@@ -31,9 +54,8 @@ class Emu:
         self.uio_out = 0
         self.uio_oe = 0
         self.ticks = 0
-        self.flags = 0  # sticky bits set by FLAG; the host reads and clears them
-        self.tx_fifo.clear()
-        self.rx_fifo.clear()
+        self.flags_set = 0  # flags set on the latest tick
+        self._escaped = False
 
     # --- host side -------------------------------------------------------
 
@@ -52,6 +74,8 @@ class Emu:
         return idx >= 8 and bool((self.prog.opendrain >> (idx - 8)) & 1)
 
     def read_pin(self, idx: int) -> int:
+        if self.levels is not None:
+            return (self.levels >> idx) & 1
         if idx < 8:
             return (self.ui_in >> idx) & 1
         bit = idx - 8
@@ -99,14 +123,22 @@ class Emu:
 
     # --- execution -------------------------------------------------------
 
+    def fetch(self) -> int:
+        """The instruction at the pc."""
+        word = self.memory[self.pc]
+        if word is None:
+            raise ValueError(f"no instruction at address {self.pc}")
+        return word
+
     def tick(self) -> None:
         """Advance one tick (= prog.clkdiv clocks)."""
         self.ticks += 1
+        self.flags_set = 0
         if self.delay:
             self.delay -= 1
             return
 
-        ins = isa.decode(self.prog.words[self.pc])
+        ins = isa.decode(self.fetch())
         self._escaped = False
         next_pc = self._execute(ins)  # reads pins before the side-set is applied
         if ins.side:
@@ -119,7 +151,7 @@ class Emu:
 
     def _execute(self, ins: Instr) -> int | None:
         """Run one instruction. Returns the next pc, or None if it stalled."""
-        next_pc = (self.pc + 1) % len(self.prog.words)
+        next_pc = self.start if self.pc == self.last else (self.pc + 1) % isa.PROG_SIZE
         pin = ins.arg & 0xF
 
         if ins.op == isa.OP_JMP:
@@ -160,7 +192,8 @@ class Emu:
                     return None
                 self.osr = self.tx_fifo[0] & isa.REG_MASK
             elif sub == isa.MISC_FLAG:
-                self.flags |= 1 << (ins.arg & 3)
+                self.flags_set = 1 << (ins.arg & 3)
+                self.flags |= self.flags_set
             elif sub == isa.MISC_PUSH:
                 if len(self.rx_fifo) >= self.fifo_depth:
                     return None

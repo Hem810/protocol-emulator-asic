@@ -1,16 +1,16 @@
-# Lockstep tests: the RTL core (src/pemu_core.v) against the emulator (sw/pemu).
-# See https://docs.cocotb.org/en/stable/quickstart.html for more info
+# Lockstep tests: the cluster (four engines, program memory, pins and the
+# host's registers) beside the chip model in sw/pemu/chip.py.
 
 SIM ?= icarus
 FST ?= -fst
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(CURDIR)/../../src
 
-VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v)
-VERILOG_SOURCES += $(CURDIR)/tb_core.v
+VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v)
+VERILOG_SOURCES += $(CURDIR)/tb_cluster.v
 COMPILE_ARGS    += -Wall -Wno-timescale
 SIM_BUILD        = sim_build
-TOPLEVEL         = tb_core
+TOPLEVEL         = tb_cluster
 
 COCOTB_TEST_MODULES = test_engine
 

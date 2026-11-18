@@ -1,8 +1,9 @@
 /*
- * Protocol emulator engine: executes instruction set v2 (see sw/pemu/isa.py).
+ * Protocol emulator engine: executes instruction set v3 (see sw/pemu/isa.py).
  *
  * The emulator in sw/pemu/emu.py is the golden model. This module matches it
- * tick for tick, which test/engine checks by running both side by side.
+ * tick for tick, which test/engine checks by running four of them, in
+ * pemu_cluster.v, beside the chip model in sw/pemu/chip.py.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -10,7 +11,7 @@
 `default_nettype none
 
 module pemu_engine #(
-    parameter ADDR_W = 6  // program memory holds 2**ADDR_W instructions (at most 8)
+    parameter ADDR_W = 8  // program memory holds 2**ADDR_W instructions (at most 8)
 ) (
     input  wire              clk,
     input  wire              rst_n,
@@ -23,6 +24,7 @@ module pemu_engine #(
     input  wire [       3:0] cfg_side_pin,   // output pin driven by side-set
     input  wire [       3:0] cfg_esc_pin,    // input pin watched by `wait ... escape`
     input  wire [ADDR_W-1:0] cfg_esc_addr,   // where such a wait jumps to
+    input  wire [ADDR_W-1:0] cfg_start,      // where the program starts, and where the pc wraps to
     input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
 
     // Program memory with a synchronous read: instr is the word that was at
@@ -42,9 +44,9 @@ module pemu_engine #(
 
     output wire [       3:0] flag_set,       // one clock high per flag the program sets
 
-    // Pins. The inputs must already be synchronised to clk.
-    input  wire [       7:0] ui_in,
-    input  wire [       7:0] uio_in,
+    // The 16 input levels as the chip drives them: ui, then uio (see
+    // pemu_cluster.v). The pads must already be synchronised to clk.
+    input  wire [      15:0] pin_level,
     output reg  [       7:0] uo_out,
     output reg  [       7:0] uio_out,
     output reg  [       7:0] uio_oe
@@ -84,9 +86,8 @@ module pemu_engine #(
 
   // ---- Pins as the program sees them -----------------------------------
 
-  // A uio pin that the engine drives reads back as the driven level.
-  wire [15:0] level = {(uio_oe & uio_out) | (~uio_oe & uio_in), ui_in};
-  wire        pin_level = level[pin];
+  wire [15:0] level = pin_level;
+  wire        in_bit = level[pin];
 
   // The level last written to each output, which is what `pin toggle` flips.
   wire [15:0] written = {(cfg_opendrain & ~uio_oe) | (~cfg_opendrain & uio_out), uo_out};
@@ -95,7 +96,7 @@ module pemu_engine #(
 
   wire       osr_bit     = cfg_msb_first ? osr[7] : osr[0];
   wire [7:0] osr_shifted = cfg_msb_first ? {osr[6:0], 1'b0} : {1'b0, osr[7:1]};
-  wire [7:0] isr_shifted = cfg_msb_first ? {isr[6:0], pin_level} : {pin_level, isr[7:1]};
+  wire [7:0] isr_shifted = cfg_msb_first ? {isr[6:0], in_bit} : {in_bit, isr[7:1]};
 
   // ---- Control flow -----------------------------------------------------
 
@@ -118,20 +119,20 @@ module pemu_engine #(
 
   // A WAIT whose pin is not at its level yet can give up, if it asks to and
   // the escape pin is at the level it names.
-  wire waiting = (op == OP_WAIT) && (pin_level != arg[7]);
+  wire waiting = (op == OP_WAIT) && (in_bit != arg[7]);
   wire escape  = waiting && arg[6] && (level[cfg_esc_pin] == arg[5]);
 
   wire stall = (waiting && !escape) || ((is_pull || is_peek) && !tx_valid) || (is_push && !rx_ready);
   wire done = exec && !stall;  // the instruction completes this clock
 
-  wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? {ADDR_W{1'b0}} : pc + 1'b1;
+  wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? cfg_start : pc + 1'b1;
   wire [ADDR_W-1:0] pc_next = !done ? pc :
                               escape ? cfg_esc_addr :
                               (is_jmp && taken) ? arg[ADDR_W-1:0] : pc_inc;
 
   // Fetch the next instruction as the current one completes, so instr always
-  // holds the word at pc.
-  assign fetch_addr = run ? pc_next : {ADDR_W{1'b0}};
+  // holds the word at pc. A halted engine fetches its first instruction.
+  assign fetch_addr = run ? pc_next : cfg_start;
 
   assign tx_pop  = done && is_pull;
   assign rx_push = done && is_push;
@@ -212,7 +213,7 @@ module pemu_engine #(
 
   always @(posedge clk) begin
     if (!rst_n || !run) begin
-      pc      <= {ADDR_W{1'b0}};
+      pc      <= cfg_start;
       x       <= 8'd0;
       y       <= 8'd0;
       isr     <= 8'd0;

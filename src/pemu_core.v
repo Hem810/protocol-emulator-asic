@@ -1,102 +1,110 @@
 /*
- * Protocol emulator core: one engine with its program memory and FIFOs.
+ * Protocol emulator core: one engine with its FIFOs, flags and settings, and
+ * its share of the host's registers (0-15 in the map in sw/pemu/host.py).
  *
- * This is everything except the host interface (pemu_host.v), which drives
- * the ports below.
- *
- * To start a program: hold run low, write the program and the settings, leave
- * at least one clock after the last write, then raise run.
+ * Program memory and the pins belong to the whole chip (pemu_cluster.v).
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 `default_nettype none
 
-module pemu_core #(
-    parameter ADDR_W = 6  // program memory holds 2**ADDR_W instructions
-) (
-    input  wire              clk,
-    input  wire              rst_n,
-    input  wire              run,            // 0 holds the engine in its reset state
+module pemu_core (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        run,         // 0 holds the engine in its reset state
+    input  wire        clear,       // empties both FIFOs and clears the flags
 
-    // Program settings. Change them only while run is low.
-    input  wire [      15:0] cfg_clkdiv,     // clocks per tick, minus one
-    input  wire              cfg_msb_first,
-    input  wire [       7:0] cfg_opendrain,
-    input  wire [       3:0] cfg_side_pin,
-    input  wire [       3:0] cfg_esc_pin,    // input pin watched by `wait ... escape`
-    input  wire [ADDR_W-1:0] cfg_esc_addr,   // where such a wait jumps to
-    input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
+    // Register access from the host, for this engine. rd high on FIFO takes
+    // the byte the host has just read out of the RX FIFO.
+    input  wire        wr,
+    input  wire        rd,
+    input  wire [ 3:0] reg_addr,
+    input  wire [ 7:0] wdata,
+    output reg  [ 7:0] rdata,
+    output wire        rx_ready,    // the RX FIFO holds a byte (so a FIFO read returns one)
+    output wire        flagged,     // a flag is set
 
-    // Program load. Write only while run is low.
-    input  wire              prog_we,
-    input  wire [ADDR_W-1:0] prog_addr,
-    input  wire [      15:0] prog_wdata,
+    // Program memory: instr is the word at the address fetched on the previous clock.
+    output wire [ 7:0] fetch_addr,
+    input  wire [15:0] instr,
 
-    input  wire              fifo_clear,     // empties both FIFOs and clears the flags
-
-    // Flags: set by the program, read and cleared by the host.
-    output reg  [       3:0] flags,
-    input  wire [       3:0] flags_clear,    // 1 clears that flag
-
-    // Host to engine FIFO. A write while it is full (level 4) is ignored.
-    input  wire              tx_wr,
-    input  wire [       7:0] tx_wdata,
-    output wire [       2:0] tx_level,
-
-    // Engine to host FIFO. A read while it is empty (level 0) is ignored.
-    input  wire              rx_rd,
-    output wire [       7:0] rx_rdata,
-    output wire [       2:0] rx_level,
-
-    // Pins. The inputs must already be synchronised to clk.
-    input  wire [       7:0] ui_in,
-    input  wire [       7:0] uio_in,
-    output wire [       7:0] uo_out,
-    output wire [       7:0] uio_out,
-    output wire [       7:0] uio_oe
+    // Pins
+    input  wire [15:0] pin_level,
+    output wire [ 7:0] uo_out,
+    output wire [ 7:0] uio_out,
+    output wire [ 7:0] uio_oe
 );
 
-  wire [ADDR_W-1:0] fetch_addr;
-  wire [      15:0] instr;
+  localparam [3:0] REG_STATUS = 4'd0, REG_FIFO = 4'd1, REG_FLAGS = 4'd2, REG_CLKDIV_L = 4'd3;
+  localparam [3:0] REG_CLKDIV_H = 4'd4, REG_PINCFG = 4'd5, REG_OPENDRAIN = 4'd6, REG_ESC_PIN = 4'd7;
+  localparam [3:0] REG_ESC_ADDR = 4'd8, REG_START = 4'd9, REG_LAST = 4'd10;
 
-  wire [       7:0] tx_data;
-  wire              tx_empty;
-  wire              tx_pop;
-  wire [       7:0] rx_data;
-  wire              rx_full;
-  wire              rx_push;
+  // ---- Settings: written by the host while the engine is halted -----------
 
-  // The host and the engine each see one end of a FIFO; these flags belong
-  // to the other end.
-  wire              tx_full;
-  wire              rx_empty;
-  wire              _unused = &{tx_full, rx_empty, 1'b0};
+  reg [15:0] cfg_clkdiv;
+  reg        cfg_msb_first;
+  reg [ 3:0] cfg_side_pin;
+  reg [ 7:0] cfg_opendrain;
+  reg [ 3:0] cfg_esc_pin;
+  reg [ 7:0] cfg_esc_addr;
+  reg [ 7:0] cfg_start;
+  reg [ 7:0] cfg_last;
 
-  // A flag that the program sets on the clock the host clears it stays set.
-  wire [       3:0] flag_set;
   always @(posedge clk) begin
-    if (!rst_n || fifo_clear) flags <= 4'd0;
-    else flags <= (flags & ~flags_clear) | flag_set;
+    if (!rst_n) begin
+      cfg_clkdiv    <= 16'd0;
+      cfg_msb_first <= 1'b0;
+      cfg_side_pin  <= 4'd0;
+      cfg_opendrain <= 8'd0;
+      cfg_esc_pin   <= 4'd0;
+      cfg_esc_addr  <= 8'd0;
+      cfg_start     <= 8'd0;
+      cfg_last      <= 8'd0;
+    end else if (wr && !run) begin
+      case (reg_addr)
+        REG_CLKDIV_L: cfg_clkdiv[7:0] <= wdata;
+        REG_CLKDIV_H: cfg_clkdiv[15:8] <= wdata;
+        REG_PINCFG: begin
+          cfg_msb_first <= wdata[4];
+          cfg_side_pin  <= wdata[3:0];
+        end
+        REG_OPENDRAIN: cfg_opendrain <= wdata;
+        REG_ESC_PIN:   cfg_esc_pin <= wdata[3:0];
+        REG_ESC_ADDR:  cfg_esc_addr <= wdata;
+        REG_START:     cfg_start <= wdata;
+        REG_LAST:      cfg_last <= wdata;
+        default: ;
+      endcase
+    end
   end
 
-  pemu_progmem #(
-      .ADDR_W(ADDR_W)
-  ) u_progmem (
-      .clk  (clk),
-      .we   (prog_we),
-      .waddr(prog_addr),
-      .wdata(prog_wdata),
-      .raddr(fetch_addr),
-      .rdata(instr)
-  );
+  // ---- FIFOs and flags ----------------------------------------------------
+
+  wire [7:0] tx_data;
+  wire       tx_empty;
+  wire       tx_pop;
+  wire [2:0] tx_level;
+  wire [7:0] rx_data;
+  wire       rx_full;
+  wire       rx_push;
+  wire [7:0] rx_head;
+  wire       rx_empty;
+  wire [2:0] rx_level;
+
+  // The host and the engine each see one end of a FIFO; this flag belongs
+  // to the other end.
+  wire       tx_full;
+  wire       _unused = &{tx_full, 1'b0};
+
+  assign rx_ready = !rx_empty;
 
   pemu_fifo u_tx_fifo (
       .clk  (clk),
       .rst_n(rst_n),
-      .clear(fifo_clear),
-      .wr   (tx_wr),
-      .wdata(tx_wdata),
+      .clear(clear),
+      .wr   (wr && reg_addr == REG_FIFO),
+      .wdata(wdata),
       .full (tx_full),
       .rd   (tx_pop),
       .rdata(tx_data),
@@ -107,18 +115,49 @@ module pemu_core #(
   pemu_fifo u_rx_fifo (
       .clk  (clk),
       .rst_n(rst_n),
-      .clear(fifo_clear),
+      .clear(clear),
       .wr   (rx_push),
       .wdata(rx_data),
       .full (rx_full),
-      .rd   (rx_rd),
-      .rdata(rx_rdata),
+      .rd   (rd && reg_addr == REG_FIFO),
+      .rdata(rx_head),
       .empty(rx_empty),
       .level(rx_level)
   );
 
+  // A flag that the program sets on the clock the host clears it stays set.
+  reg  [3:0] flags;
+  wire [3:0] flag_set;
+  wire [3:0] flags_clear = (wr && reg_addr == REG_FLAGS) ? wdata[3:0] : 4'd0;
+  always @(posedge clk) begin
+    if (!rst_n || clear) flags <= 4'd0;
+    else flags <= (flags & ~flags_clear) | flag_set;
+  end
+  assign flagged = |flags;
+
+  // ---- Register reads -----------------------------------------------------
+
+  always @(*) begin
+    case (reg_addr)
+      REG_STATUS:    rdata = {run, rx_level, flagged, tx_level};
+      REG_FIFO:      rdata = rx_empty ? 8'h00 : rx_head;
+      REG_FLAGS:     rdata = {4'd0, flags};
+      REG_CLKDIV_L:  rdata = cfg_clkdiv[7:0];
+      REG_CLKDIV_H:  rdata = cfg_clkdiv[15:8];
+      REG_PINCFG:    rdata = {3'd0, cfg_msb_first, cfg_side_pin};
+      REG_OPENDRAIN: rdata = cfg_opendrain;
+      REG_ESC_PIN:   rdata = {4'd0, cfg_esc_pin};
+      REG_ESC_ADDR:  rdata = cfg_esc_addr;
+      REG_START:     rdata = cfg_start;
+      REG_LAST:      rdata = cfg_last;
+      default:       rdata = 8'h00;
+    endcase
+  end
+
+  // ---- The engine ---------------------------------------------------------
+
   pemu_engine #(
-      .ADDR_W(ADDR_W)
+      .ADDR_W(8)
   ) u_engine (
       .clk          (clk),
       .rst_n        (rst_n),
@@ -129,6 +168,7 @@ module pemu_core #(
       .cfg_side_pin (cfg_side_pin),
       .cfg_esc_pin  (cfg_esc_pin),
       .cfg_esc_addr (cfg_esc_addr),
+      .cfg_start    (cfg_start),
       .cfg_last     (cfg_last),
       .fetch_addr   (fetch_addr),
       .instr        (instr),
@@ -139,8 +179,7 @@ module pemu_core #(
       .rx_ready     (!rx_full),
       .rx_push      (rx_push),
       .flag_set     (flag_set),
-      .ui_in        (ui_in),
-      .uio_in       (uio_in),
+      .pin_level    (pin_level),
       .uo_out       (uo_out),
       .uio_out      (uio_out),
       .uio_oe       (uio_oe)

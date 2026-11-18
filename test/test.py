@@ -58,6 +58,7 @@ class Chip:
         self.dut = dut
         self.half_ns = half_ns  # half an SCK period; not a multiple of the 20 ns clock on purpose
         self.ui = 1 << CS_N  # CS idles high
+        self.layout = host.Layout()  # where each engine's program sits
 
     def _ui(self, bit: int, value: int) -> None:
         self.ui = (self.ui & ~(1 << bit)) | (value << bit)
@@ -105,30 +106,41 @@ class Chip:
         await Timer(2 * half, unit="ns")
         return bytes(reply)
 
-    async def status(self) -> host.Status:
-        return host.parse_status((await self.transfer(host.read(host.REG_STATUS, 0)))[0])
+    async def status(self, engine: int = 0) -> host.Status:
+        return host.parse_status((await self.transfer(host.read(host.REG_STATUS, 1, engine)))[1])
 
-    async def start(self, prog) -> None:
-        """Halt the engine, empty the FIFOs, load `prog` and run it."""
-        await self.transfer(host.write(host.REG_CTRL, [host.CTRL_CLEAR]))
-        await self.transfer(host.load(prog))
-        await self.transfer(host.write(host.REG_CTRL, [host.CTRL_RUN]))
+    async def summary(self) -> host.Summary:
+        """The byte that comes back during any command byte."""
+        return host.parse_summary((await self.transfer(host.read(host.REG_ID, 0)))[0])
 
-    async def exchange(self, send: bytes, expect: int) -> bytes:
-        """Feed `send` to the program and collect `expect` bytes from it, as the FIFOs allow."""
+    async def load(self, prog, engine: int = 0) -> None:
+        """Halt the engine, empty its FIFOs and load `prog` on it, in blocks no other program uses."""
+        for transaction in self.layout.load(engine, prog):
+            await self.transfer(transaction)
+
+    async def run(self, *engines: int) -> None:
+        await self.transfer(host.write(host.REG_CTRL, host.ctrl(start=engines)))
+
+    async def start(self, prog, engine: int = 0) -> None:
+        """Load `prog` on an engine and run it."""
+        await self.load(prog, engine)
+        await self.run(engine)
+
+    async def exchange(self, send: bytes, expect: int, engine: int = 0) -> bytes:
+        """Feed `send` to an engine's program and collect `expect` bytes from it, as the FIFOs allow."""
         to_send = bytearray(send)
         received = bytearray()
         for _ in range(800):
             if not to_send and len(received) == expect:
                 return bytes(received)
-            status = await self.status()
+            status = await self.status(engine)
             if to_send and status.tx_room:
                 chunk = bytes(to_send[: status.tx_room])
                 del to_send[: len(chunk)]
-                await self.transfer(host.write(host.REG_FIFO, chunk))
+                await self.transfer(host.write(host.REG_FIFO, chunk, engine))
             want = min(status.rx_level, expect - len(received))
             if want:
-                received += (await self.transfer(host.read(host.REG_FIFO, want)))[1:]
+                received += (await self.transfer(host.read(host.REG_FIFO, want, engine)))[1:]
         raise AssertionError(
             f"gave up with {len(to_send)} bytes unsent and {len(received)} of {expect} received: {bytes(received).hex(' ')}"
         )
@@ -243,12 +255,12 @@ async def test_link(dut, half_ns):
     chip = Chip(dut, half_ns)
     await chip.reset()
 
-    # STATUS comes back during the command byte, then the register.
+    # SUMMARY comes back during the command byte, then the register.
     assert await chip.transfer(host.read(host.REG_ID, 1)) == bytes([0x00, host.ID])
     # ID is above PROG_DATA, so the register number stays put.
     assert await chip.transfer(host.read(host.REG_ID, 3)) == bytes([0x00, host.ID, host.ID, host.ID])
     # A transaction cut short in the middle of a byte does not upset the next one.
-    await chip.transfer(bytes([host.REG_CTRL, host.CTRL_RUN]), abort_after=13)
+    await chip.transfer(host.write(host.REG_CTRL, host.ctrl(start=[0])), abort_after=13)
     assert await chip.transfer(host.read(host.REG_ID, 1)) == bytes([0x00, host.ID])
 
 
@@ -256,26 +268,26 @@ async def test_link(dut, half_ns):
 async def test_settings(dut):
     chip = Chip(dut)
     await chip.reset()
+    chip.layout.place(0, assemble(ECHO))  # block 0 is in use, so engine 2's program goes after it
     prog = firmware("i2c_target.s")  # it uses every setting
-    size = len(prog.words)
-    assert (prog.clkdiv, prog.msb_first, prog.opendrain, prog.escape_pin) == (2, True, 0x0C, 11)
-    assert 0 < prog.escape_addr < size
-    # CLKDIV low and high, PINCFG, OPENDRAIN, ESC_PIN, ESC_ADDR, LAST, PROG_ADDR
-    expected = [1, 0, 0x10, 0x0C, 11, prog.escape_addr, size - 1, size]
+    await chip.load(prog, engine=2)
+    placed = chip.layout.programs[2]
+    assert (placed.origin, placed.last) == (32, 32 + len(prog.words) - 1)  # blocks 1 and 2
+    # CLKDIV low and high, PINCFG, OPENDRAIN, ESC_PIN, ESC_ADDR, START, LAST
+    expected = [1, 0, 0x10, 0x0C, 11, placed.escape_addr, placed.origin, placed.last]
+    assert expected == host.settings(placed)
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8, engine=2))) == [0x00] + expected
 
-    await chip.transfer(host.load(prog))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8))) == [0x00] + expected
-
-    # While the engine runs, the settings cannot be changed.
-    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_RUN]))
-    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09]))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8))) == [0x80] + expected
-    # CTRL, then STATUS: the register number goes up by one.
-    assert list(await chip.transfer(host.read(host.REG_CTRL, 2))) == [0x80, 0x01, 0x80]
-
-    await chip.transfer(host.write(host.REG_CTRL, [0]))
-    await chip.transfer(host.write(host.REG_CLKDIV_L, [1, 2]))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 2))) == [0x00, 1, 2]
+    # While an engine runs, its settings cannot be changed; another engine's can.
+    await chip.run(2)
+    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09], engine=2))
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8, engine=2))) == [0x00] + expected
+    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x35], engine=3))
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 3, engine=3))) == [0x00, 0xA1, 0xA2, 0x15]
+    # CTRL holds the run bits; blocks 1 and 2 belong to engine 2, the rest to engine 0.
+    assert list(await chip.transfer(host.read(host.REG_CTRL, 4))) == [0x00, 0b0100, 0, 0b00_10_10_00, 0]
+    # STATUS, then FIFO, which stays put.
+    assert list(await chip.transfer(host.read(host.REG_STATUS, 3, engine=2))) == [0x00, 0x80, 0x00, 0x00]
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
@@ -291,52 +303,78 @@ async def test_fifo_echo(dut):
 async def test_fifo_limits(dut):
     chip = Chip(dut)
     await chip.reset()
-    await chip.transfer(host.load(assemble(ECHO)))  # loaded, not running
+    await chip.load(assemble(ECHO), engine=1)  # loaded, not running
 
-    await chip.transfer(host.write(host.REG_FIFO, b"\x11\x22\x33\x44\x55\x66"))  # only four fit
-    assert await chip.status() == host.Status(run=False, rx_level=0, tx_level=4)
+    await chip.transfer(host.write(host.REG_FIFO, b"\x11\x22\x33\x44\x55\x66", engine=1))  # only four fit
+    assert await chip.status(1) == host.Status(run=False, rx_level=0, tx_level=4)
     # Reading the empty RX FIFO returns zeros and changes nothing.
-    assert await chip.transfer(host.read(host.REG_FIFO, 2)) == bytes([0x04, 0x00, 0x00])
-    assert await chip.status() == host.Status(run=False, rx_level=0, tx_level=4)
+    assert await chip.transfer(host.read(host.REG_FIFO, 2, engine=1)) == bytes([0x00, 0x00, 0x00])
+    assert await chip.status(1) == host.Status(run=False, rx_level=0, tx_level=4)
 
-    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_RUN]))
-    assert await chip.exchange(b"", 4) == b"\x11\x22\x33\x44"
+    await chip.run(1)
+    assert await chip.exchange(b"", 4, engine=1) == b"\x11\x22\x33\x44"
 
-    # CTRL bit 1 empties both FIFOs.
-    await chip.transfer(host.write(host.REG_CTRL, [0]))
-    await chip.transfer(host.write(host.REG_FIFO, b"\xaa\xbb"))
-    assert (await chip.status()).tx_level == 2
-    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_CLEAR]))
-    assert await chip.status() == host.Status(run=False, rx_level=0, tx_level=0)
+    # CLEAR empties both FIFOs of the engines it names.
+    await chip.transfer(host.write(host.REG_CTRL, host.ctrl(stop=[1])))
+    await chip.transfer(host.write(host.REG_FIFO, b"\xaa\xbb", engine=1))
+    assert (await chip.status(1)).tx_level == 2
+    await chip.transfer(host.write(host.REG_CLEAR, [0b1101]))
+    assert await chip.status(1) == host.Status(run=False, rx_level=0, tx_level=2)
+    await chip.transfer(host.write(host.REG_CLEAR, [0b0010]))
+    assert await chip.status(1) == host.Status(run=False, rx_level=0, tx_level=0)
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
 async def test_byte_arriving_during_an_empty_read_is_not_lost(dut):
     chip = Chip(dut)
     await chip.reset()
-    await chip.start(assemble(".clkdiv 2000\n" + ECHO))  # takes thousands of clocks to echo
-    await chip.transfer(host.write(host.REG_FIFO, b"\x77"))
+    await chip.start(assemble(".clkdiv 2000\n" + ECHO), engine=3)  # takes thousands of clocks to echo
+    await chip.transfer(host.write(host.REG_FIFO, b"\x77", engine=3))
 
     # Start reading while the RX FIFO is still empty, then stall in the middle
     # of the byte until the program has pushed its reply.
-    reply = await chip.transfer(host.read(host.REG_FIFO, 1), stall=(12, 10000))
+    reply = await chip.transfer(host.read(host.REG_FIFO, 1, engine=3), stall=(12, 10000))
     assert reply[1] == 0x00, "the FIFO was empty when the read began"
 
-    assert (await chip.status()).rx_level == 1, "the byte must still be there"
-    assert (await chip.transfer(host.read(host.REG_FIFO, 1)))[1] == 0x77
+    assert (await chip.status(3)).rx_level == 1, "the byte must still be there"
+    assert (await chip.transfer(host.read(host.REG_FIFO, 1, engine=3)))[1] == 0x77
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
-async def test_program_cannot_be_changed_while_running(dut):
+async def test_a_running_programs_blocks_cannot_be_written(dut):
     chip = Chip(dut)
     await chip.reset()
-    await chip.transfer(host.load(assemble(ECHO)))
-    await chip.transfer(host.write(host.REG_PROG_ADDR, [0]))  # point back at the first instruction
-    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_RUN]))
+    chip.layout.place(0, assemble(ECHO))
+    await chip.start(assemble(ECHO), engine=2)  # in block 1
+    await chip.transfer(host.write(host.REG_PROG_ADDR, [32] + [0x00] * 8))  # must be ignored
+    assert (await chip.transfer(host.read(host.REG_PROG_ADDR, 1)))[1] == 32, "and the address does not move"
+    assert await chip.exchange(b"\x42\x99", 2, engine=2) == b"\x42\x99"
 
-    await chip.transfer(host.write(host.REG_PROG_DATA, b"\x00\x00" * 4))  # must be ignored
-    await chip.transfer(host.load(firmware("uart_tx.s")))  # and so must this
-    assert await chip.exchange(b"\x42\x99", 2) == b"\x42\x99"
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_half_an_instruction_is_dropped(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    await chip.transfer(host.write(host.REG_PROG_DATA, [0xAA]))  # one byte of an instruction, then CS rises
+    await chip.start(assemble(ECHO))  # its first byte must start a new instruction
+    assert await chip.exchange(b"\x42", 1) == b"\x42"
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_flags(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    await chip.start(assemble("flag 0\nflag 2\nhalt: jmp halt"), engine=1)
+    await ClockCycles(dut.clk, 10)
+
+    assert (await chip.status(1)).flagged
+    assert await chip.transfer(host.read(host.REG_FLAGS, 1, engine=1)) == bytes([0x20, 0b0101])  # SUMMARY, then FLAGS
+    await chip.transfer(host.write(host.REG_FLAGS, [0b0001], engine=1))  # writing 1 clears that flag only
+    assert (await chip.transfer(host.read(host.REG_FLAGS, 1, engine=1)))[1] == 0b0100
+    assert await chip.summary() == host.Summary(rx_ready=0, flagged=0b0010)
+
+    await chip.transfer(host.write(host.REG_CLEAR, [0b0010]))  # so does emptying the FIFOs
+    assert await chip.transfer(host.read(host.REG_FLAGS, 1, engine=1)) == bytes([0x00, 0x00])
 
 
 # --- firmware, end to end ------------------------------------------------------
@@ -544,23 +582,6 @@ async def test_spi_target(dut):
     assert await chip.exchange(b"", 3) == b"".join(sent)
 
 
-@cocotb.test(timeout_time=5, timeout_unit="ms")
-async def test_flags(dut):
-    chip = Chip(dut)
-    await chip.reset()
-    await chip.start(assemble("flag 0\nflag 2\nhalt: jmp halt"))
-    await ClockCycles(dut.clk, 10)
-
-    assert (await chip.status()).flagged
-    assert await chip.transfer(host.read(host.REG_FLAGS, 1)) == bytes([0x88, 0b0101])  # STATUS, then FLAGS
-    await chip.transfer(host.write(host.REG_FLAGS, [0b0001]))  # writing 1 clears that flag only
-    assert (await chip.transfer(host.read(host.REG_FLAGS, 1)))[1] == 0b0100
-    assert (await chip.status()).flagged
-
-    await chip.transfer(host.write(host.REG_CTRL, [host.CTRL_CLEAR]))  # so does emptying the FIFOs
-    assert await chip.transfer(host.read(host.REG_FLAGS, 1)) == bytes([0x00, 0x00])
-
-
 async def attach_i2c_controller(dut, controller: Emu, replies: bytearray) -> None:
     """Our I2C controller firmware, running in the emulator, on uio[2] (SCL) and uio[3] (SDA)."""
     clock = 0
@@ -604,3 +625,68 @@ async def test_i2c_target(dut):
         await ClockCycles(dut.clk, 500)
     assert bytes(replies[0::2]) == bytes([i2c_link.WRITE, 0x20, 0x55, i2c_link.READ, 0xC3, 0x3C])
     assert [byte & 1 for byte in replies[1::2]] == [0, 0, 0, 0, 0, 1], "ACK levels the controller saw"
+
+
+# --- several engines -----------------------------------------------------------
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_uart_out_and_back_on_two_engines(dut):
+    chip = Chip(dut)
+    await chip.reset()
+
+    async def loopback() -> None:  # a wire from UART TX (uo[4]) to UART RX (ui[3])
+        while True:
+            await FallingEdge(dut.clk)
+            chip._ui(UART_RX, (int(dut.uo_out.value) >> UART_TX) & 1)
+
+    cocotb.start_soon(loopback())
+    tx, rx = firmware("uart_tx.s"), firmware("uart_rx.s")
+    await chip.start(tx, engine=0)
+    await chip.load(rx, engine=1)
+    await ClockCycles(dut.clk, 4 * rx.clkdiv)  # the line is idle (high) before the receiver starts
+    await chip.run(1)
+
+    await chip.exchange(b"Hi!", 0, engine=0)
+    assert await chip.exchange(b"", 3, engine=1) == b"Hi!"
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_i2c_controller_and_target_on_one_chip(dut):
+    chip = Chip(dut)
+    await chip.reset()
+
+    async def pull_ups() -> None:  # on SCL (uio[2]) and SDA (uio[3]); nothing else on the bus
+        while True:
+            await FallingEdge(dut.clk)
+            for bit in (2, 3):
+                assert uio_level(dut, bit, 0) != 1, "the chip must never drive an I2C line high"
+            dut.uio_in.value = (uio_level(dut, 2, 1) << 2) | (uio_level(dut, 3, 1) << 3)
+
+    cocotb.start_soon(pull_ups())
+    await chip.load(firmware("i2c_controller.s"), engine=0)
+    await chip.load(firmware("i2c_target.s"), engine=1)
+    await chip.run(0, 1)
+
+    await chip.exchange(b"\xc3\x3c", 0, engine=1)  # what the target answers a read with
+    frames = i2c_link.write(i2c_link.WRITE, b"\x20\x55", stop=False) + i2c_link.read(2)
+    replies = await chip.exchange(b"".join(bytes([flags, data]) for data, flags in frames), 2 * len(frames))
+    assert replies[0::2] == bytes([i2c_link.WRITE, 0x20, 0x55, i2c_link.READ, 0xC3, 0x3C])
+    assert [byte & 1 for byte in replies[1::2]] == [0, 0, 0, 0, 0, 1], "ACK levels the controller saw"
+    assert await chip.exchange(b"", 2, engine=1) == b"\x20\x55", "what the target received"
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_load_a_program_while_another_engine_runs(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    await chip.start(assemble(ECHO), engine=1)
+    assert await chip.exchange(b"\x01", 1, engine=1) == b"\x01"
+
+    prog = firmware("uart_tx.s")
+    await chip.start(prog, engine=0)  # into a free block, while engine 1 runs
+    assert chip.layout.owners()[:2] == [1, 0]
+    receiver = cocotb.start_soon(uart_receive(dut, 2, clocks_per_bit=8 * prog.clkdiv))
+    await chip.exchange(b"OK", 0, engine=0)
+    assert await chip.exchange(b"\x02\x03", 2, engine=1) == b"\x02\x03", "engine 1 never stopped"
+    assert await receiver == b"OK"

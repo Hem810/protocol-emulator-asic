@@ -1,11 +1,24 @@
-"""Instruction set v2.
+"""Instruction set v3.
 
 v0 was a PIO-like strawman. v1 fixed what transmit-side firmware found wrong
-with it, and v2 adds what receive-side firmware needed. docs/isa-notes.md
-gives the reason for every feature.
+with it, and v2 adds what receive-side firmware needed. v3 keeps the v2
+instructions and runs them on four engines that share 256 instructions of
+program memory and the pins. docs/isa-notes.md gives the reason for every
+feature.
+
+The chip (v3)
+    Four engines, each with its own registers, FIFOs, flags and settings.
+    Program memory is 256 instructions in eight blocks of 32. Each block
+    belongs to one engine, and an engine can only run code from its own
+    blocks. A program runs from its start address, and the pc wraps back to
+    the start after the last instruction. Jump targets and the escape address
+    are absolute, so a program is relocated when it is placed (see relocate).
+    Outputs are shared: an output is high if any engine drives it high, and an
+    open-drain pin is low if any engine pulls it low. Every engine reads the
+    pins as the chip drives them, so one engine sees another's outputs at once.
 
 Machine state (per engine)
-    pc        program counter, wraps to 0 after the last instruction
+    pc        program counter, wraps to the start after the last instruction
     x, y      8-bit scratch registers / loop counters
     isr, osr  8-bit input / output shift registers
     tx fifo   host -> engine bytes, read by PULL and PEEK
@@ -19,6 +32,8 @@ Program settings (loaded with the program, fixed while it runs)
                releases it instead of driving it high
     side pin   one output pin that any instruction except JMP can also drive
     escape     one input pin and one address: a WAIT can give up and jump there
+    origin     where the program sits in program memory: the pc starts there,
+               and wraps back there after the program's last instruction
 
 Timing
     One "tick" is `clkdiv` clocks. Every instruction takes 1 tick plus `delay`
@@ -27,13 +42,15 @@ Timing
     complete. A WAIT that escapes jumps at once, without its delay.
     A side-set takes effect on the instruction's first tick, stalled or not.
     Within a tick, pins are read before anything is written.
+    Each engine has its own clkdiv. Engines started by the same host write
+    count their ticks from the same clock.
 
 Pins
     Input index:  0-7 = ui[0..7],  8-15 = uio[0..7]
     Output index: 0-7 = uo[0..7],  8-15 = uio[0..7]
     On the chip, uo[7] carries the host interface's MISO, so a program cannot
     drive output 7 and the assembler rejects it.
-    Reading a uio pin that the engine is driving returns the driven level.
+    Reading a uio pin that an engine is driving returns the driven level.
 
 Shifting
     OUT and `JMP osr` take one bit out of the OSR; IN puts one bit into the ISR.
@@ -83,9 +100,12 @@ Encoding (16 bits)
     Reserved encodings must not be used. The emulator rejects them.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 PROG_SIZE = 256  # instructions; limited by the 8-bit JMP target
+BLOCK_SIZE = 32  # program memory comes in blocks of this many instructions
+NUM_BLOCKS = PROG_SIZE // BLOCK_SIZE
+NUM_ENGINES = 4
 MAX_DELAY = 7
 MAX_CLKDIV = 65536
 HOST_OUTPUT = 7  # output index taken by the host interface
@@ -144,3 +164,28 @@ class Program:
     side_pin: int | None = None  # output pin index driven by side-set
     escape_pin: int | None = None  # input pin index watched by `wait ... escape`
     escape_addr: int = 0  # where such a wait jumps to
+    origin: int = 0  # address of the first instruction; also where the pc starts and wraps to
+
+    @property
+    def last(self) -> int:
+        """Address of the last instruction."""
+        return self.origin + len(self.words) - 1
+
+    @property
+    def blocks(self) -> range:
+        """The program memory blocks the program occupies."""
+        return range(self.origin // BLOCK_SIZE, self.last // BLOCK_SIZE + 1)
+
+
+def relocate(prog: Program, origin: int) -> Program:
+    """The program moved to start at `origin`: jump targets and the escape address move with it."""
+    if not (0 <= origin and origin + len(prog.words) <= PROG_SIZE):
+        raise ValueError(f"{len(prog.words)} instructions do not fit at address {origin}")
+    shift = origin - prog.origin
+    words = []
+    for word in prog.words:
+        ins = decode(word)
+        if ins.op == OP_JMP:
+            ins = Instr(OP_JMP, ins.arg + shift, cond=ins.cond)
+        words.append(encode(ins))
+    return replace(prog, words=words, origin=origin, escape_addr=prog.escape_addr + shift)

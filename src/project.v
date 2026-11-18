@@ -1,8 +1,8 @@
 /*
- * Protocol emulator: a small programmable engine for bit-level protocols.
+ * Protocol emulator: four small programmable engines for bit-level protocols.
  *
- * The host (the demo board's RP2350) loads a program over SPI and exchanges
- * bytes with it through two FIFOs. The program drives and reads the pins.
+ * The host (the demo board's RP2350) loads programs over SPI and exchanges
+ * bytes with each engine through its FIFOs. The programs drive and read the pins.
  *
  *   ui[5]  host SPI CS (active low)     uo[7]  host SPI MISO
  *   ui[6]  host SPI SCK
@@ -28,10 +28,8 @@ module tt_um_hem810_protocol_emulator (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  localparam ADDR_W = 6;  // 64 instructions of program memory
-
   // Every input goes through two flip-flops before anything uses it. The
-  // program therefore sees its inputs two clocks late.
+  // programs therefore see their inputs two clocks late.
   reg [7:0] ui_meta, ui_sync;
   reg [7:0] uio_meta, uio_sync;
   always @(posedge clk) begin
@@ -41,95 +39,58 @@ module tt_um_hem810_protocol_emulator (
     uio_sync <= uio_meta;
   end
 
-  wire              run;
-  wire [      15:0] cfg_clkdiv;
-  wire              cfg_msb_first;
-  wire [       7:0] cfg_opendrain;
-  wire [       3:0] cfg_side_pin;
-  wire [       3:0] cfg_esc_pin;
-  wire [ADDR_W-1:0] cfg_esc_addr;
-  wire [ADDR_W-1:0] cfg_last;
-  wire              prog_we;
-  wire [ADDR_W-1:0] prog_addr;
-  wire [      15:0] prog_wdata;
-  wire              fifo_clear;
-  wire              tx_wr;
-  wire [       7:0] tx_wdata;
-  wire [       2:0] tx_level;
-  wire              rx_rd;
-  wire [       7:0] rx_rdata;
-  wire [       2:0] rx_level;
-  wire [       3:0] flags;
-  wire [       3:0] flags_clear;
+  wire       bus_sel;
+  wire [1:0] bus_engine;
+  wire [4:0] bus_reg;
+  wire       bus_wr;
+  wire [7:0] bus_wdata;
+  wire       bus_rd;
+  wire [7:0] bus_rdata;
+  wire       bus_rvalid;
+  wire [7:0] summary;
 
-  wire              host_miso;
-  wire [       7:0] core_uo;
+  wire       host_miso;
+  wire [7:0] cluster_uo;
 
-  pemu_host #(
-      .ADDR_W(ADDR_W)
-  ) u_host (
-      .clk          (clk),
-      .rst_n        (rst_n),
-      .spi_cs_n     (ui_sync[5]),
-      .spi_sck      (ui_sync[6]),
-      .spi_mosi     (ui_sync[7]),
-      .spi_miso     (host_miso),
-      .run          (run),
-      .cfg_clkdiv   (cfg_clkdiv),
-      .cfg_msb_first(cfg_msb_first),
-      .cfg_opendrain(cfg_opendrain),
-      .cfg_side_pin (cfg_side_pin),
-      .cfg_esc_pin  (cfg_esc_pin),
-      .cfg_esc_addr (cfg_esc_addr),
-      .cfg_last     (cfg_last),
-      .prog_we      (prog_we),
-      .prog_addr    (prog_addr),
-      .prog_wdata   (prog_wdata),
-      .fifo_clear   (fifo_clear),
-      .tx_wr        (tx_wr),
-      .tx_wdata     (tx_wdata),
-      .tx_level     (tx_level),
-      .rx_rd        (rx_rd),
-      .rx_rdata     (rx_rdata),
-      .rx_level     (rx_level),
-      .flags        (flags),
-      .flags_clear  (flags_clear)
+  pemu_host u_host (
+      .clk       (clk),
+      .rst_n     (rst_n),
+      .spi_cs_n  (ui_sync[5]),
+      .spi_sck   (ui_sync[6]),
+      .spi_mosi  (ui_sync[7]),
+      .spi_miso  (host_miso),
+      .bus_sel   (bus_sel),
+      .bus_engine(bus_engine),
+      .bus_reg   (bus_reg),
+      .bus_wr    (bus_wr),
+      .bus_wdata (bus_wdata),
+      .bus_rd    (bus_rd),
+      .bus_rdata (bus_rdata),
+      .bus_rvalid(bus_rvalid),
+      .summary   (summary)
   );
 
-  pemu_core #(
-      .ADDR_W(ADDR_W)
-  ) u_core (
-      .clk          (clk),
-      .rst_n        (rst_n),
-      .run          (run),
-      .cfg_clkdiv   (cfg_clkdiv),
-      .cfg_msb_first(cfg_msb_first),
-      .cfg_opendrain(cfg_opendrain),
-      .cfg_side_pin (cfg_side_pin),
-      .cfg_esc_pin  (cfg_esc_pin),
-      .cfg_esc_addr (cfg_esc_addr),
-      .cfg_last     (cfg_last),
-      .prog_we      (prog_we),
-      .prog_addr    (prog_addr),
-      .prog_wdata   (prog_wdata),
-      .fifo_clear   (fifo_clear),
-      .flags        (flags),
-      .flags_clear  (flags_clear),
-      .tx_wr        (tx_wr),
-      .tx_wdata     (tx_wdata),
-      .tx_level     (tx_level),
-      .rx_rd        (rx_rd),
-      .rx_rdata     (rx_rdata),
-      .rx_level     (rx_level),
-      .ui_in        (ui_sync),
-      .uio_in       (uio_sync),
-      .uo_out       (core_uo),
-      .uio_out      (uio_out),
-      .uio_oe       (uio_oe)
+  pemu_cluster u_cluster (
+      .clk       (clk),
+      .rst_n     (rst_n),
+      .bus_sel   (bus_sel),
+      .bus_engine(bus_engine),
+      .bus_reg   (bus_reg),
+      .bus_wr    (bus_wr),
+      .bus_wdata (bus_wdata),
+      .bus_rd    (bus_rd),
+      .bus_rdata (bus_rdata),
+      .bus_rvalid(bus_rvalid),
+      .summary   (summary),
+      .ui_in     (ui_sync),
+      .uio_in    (uio_sync),
+      .uo_out    (cluster_uo),
+      .uio_out   (uio_out),
+      .uio_oe    (uio_oe)
   );
 
-  assign uo_out = {host_miso, core_uo[6:0]};
+  assign uo_out = {host_miso, cluster_uo[6:0]};
 
-  wire _unused = &{ena, core_uo[7], 1'b0};
+  wire _unused = &{ena, cluster_uo[7], 1'b0};
 
 endmodule

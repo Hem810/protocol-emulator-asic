@@ -26,8 +26,8 @@
 ; With CPHA 0 the first wait finds SCK already at SHIFT, so the first bit goes
 ; out as soon as CS falls.
 ;
-; The loop is at address 0 so that the code which prepares the next byte, at
-; the end, runs straight into it without a jump.
+; The loop is the program's first instruction so that the code which prepares
+; the next byte, at the end, runs straight into it as the pc wraps, without a jump.
 
 .clkdiv 1
 .order msb
