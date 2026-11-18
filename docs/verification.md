@@ -6,7 +6,7 @@ of it, and a mutation check then tests the tests.
 | Layer | Checked against | Where |
 | --- | --- | --- |
 | Assembler and emulator | Hand-written expectations, one behaviour per test | `sw/tests/test_pemu.py` |
-| Firmware (UART, SPI, I2C) | Bus models that follow the protocol, not the program | `sw/tests/` |
+| Firmware (UART, SPI, I2C, JTAG, WS2812, 1-Wire, PS/2, SWD) | Bus models that follow the protocol, not the program | `sw/tests/` |
 | RTL core | The emulator, compared after every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
 | All of the tests | Deliberately broken RTL and firmware | `test/mutation.py` |
@@ -15,25 +15,55 @@ Run everything with `make test`, and the mutation check with `make mutation`.
 
 ## Firmware against bus models
 
-`sw/tests/bus_models.py` has an SPI target, an I2C memory device, an SPI controller and a UART
-line generator. They work in ticks from the levels on the bus and know nothing about the
-firmware. The I2C target firmware is tested differently: it shares a bus with the I2C
+`sw/tests/bus_models.py` has an SPI target, an I2C memory device, an SPI controller, a UART
+line generator, JTAG TAPs that follow the IEEE 1149.1 state machine and can be chained, a chain
+of WS2812 LEDs, a 1-Wire bus with devices, a PS/2 keyboard, and an ARM SWD debug port with a
+MEM-AP. They work from the levels on the bus, in ticks or in microseconds, and know nothing
+about the firmware. The I2C target firmware is tested differently: it shares a bus with the I2C
 controller firmware in a second emulator, each at its own clock divider. On top of the data
 being right, the tests check:
 
-- **SPI:** mode 0 edges (MOSI stable while SCK is high, SCK low when CS changes), a 50% clock,
-  and CS framing set by the host.
+- **SPI:** all four modes. MOSI is steady for a tick before the edge that samples it and
+  between the leading and trailing edges, SCK is at its idle level when CS changes, the clock
+  is 50%, and CS framing is set by the host. A controller built for any other mode is caught,
+  which checks that the device model really tells the modes apart.
 - **I2C:** every minimum time in the specification for standard mode at 100 kHz and fast mode
   at 385 kHz, clock stretching after every bit, and that the controller never drives SCL or SDA
   high or touches any other pin.
 - **UART receive:** start edges at every eighth of a tick, bytes back to back with the sender
   2% fast and 2% slow, a framing error, and a glitch too short to be a start bit.
-- **SPI target:** the measured fastest clock at every alignment, MISO released while CS is
+- **SPI target:** in all four modes, the measured fastest clock at every alignment, MISO released while CS is
   high, a transaction cut short mid-byte, and a reply that arrives late.
 - **I2C target:** only its own address is acknowledged, writes and reads, a write then a read
   after a repeated START, a STOP followed at once by a START, and a slow host in both
   directions: the clock is stretched and no byte is lost. Bus timing is checked throughout,
   including when the target is the one releasing the clock.
+
+- **JTAG:** IDCODE after a reset, and a reset from any state; the IR captures `...01` and
+  updates; a USER register written and read back at lengths from 1 to 65 bits and at 1,100
+  bits (more than one bytes command); BYPASS delays by one bit; two TAPs in a chain with
+  different IR lengths; and a host that is slow to send. TMS and TDI must be steady on the tick
+  before and the tick after every rising edge of TCK.
+- **WS2812:** every pulse is judged against the datasheet's windows (a 0 high for 250-550 ns
+  and low for 700-1000, a 1 high for 650-950 and low for 300-600), and only 50 us low latches.
+  Frames reach every LED in a chain at 25, 50 and 60 MHz; frames shorter and longer than the
+  chain; a second frame; and a host pause in the middle of a frame.
+- **1-Wire:** the master's pulses are checked against standard-speed timing (a reset of
+  480-960 us and 480 us before the next slot; a slot low for 1-15 or 60-120 us, at least 60 us
+  apart, with 1 us of recovery). Presence pulses at both ends of the standard's range, a device
+  that holds a 0 for only the minimum 15 us, an empty bus, READ ROM, MATCH ROM with two
+  devices, the scratchpad with its CRC, and a ROM search over five devices.
+- **PS/2:** the keyboard model clocks frames, honours inhibit and request-to-send, aborts and
+  resends when the host takes the bus mid-frame, acknowledges and answers commands, and checks
+  that the host held the clock low for 100 us and changed DATA only while the clock was low. Its
+  lines take 5 us to rise. Clocks at both ends of the standard, bad parity and stop bits,
+  every byte value sent, a slow host, a command that collides with a frame, and a missing
+  acknowledge.
+- **SWD:** the debug port model switches from JTAG, answers only after a line reset, insists
+  on DPIDR first, locks up on a malformed request, posts AP reads, and checks that the host
+  never drives SWDIO while it does and holds it steady on each rising edge. Tests: connect,
+  power-up, memory written and read back, posted reads with auto-increment, WAIT retried,
+  FAULT and a parity error reported.
 
 ## RTL core against the emulator
 
@@ -44,9 +74,10 @@ every tick these must be identical: `pc`, `x`, `y`, `isr`, `osr`, the delay coun
 
 Two kinds of program are run:
 
-- **The firmware.** Each of the six programs, with its bus model attached, at its own clock
-  divider and at a second one. The I2C target is fed what it saw when the I2C controller
-  firmware talked to it in the emulator.
+- **The firmware.** Each of the eleven programs, with its bus model attached, at its own clock
+  divider and at a second one (one clock per tick for all but the SPI target, which needs
+  three); the two SPI programs in all four modes. The I2C target is
+  fed what it saw when the I2C controller firmware talked to it in the emulator.
 - **Random programs.** 300 programs of random valid instructions, 400 ticks each (120,000
   ticks). Settings, pin inputs and host behaviour are random too, including a careless host
   that writes to a full FIFO and reads from an empty one. Bits that an instruction ignores are
@@ -74,19 +105,26 @@ chip's clock, and device models sit on the program's pins.
 - **A race:** a byte that the program pushes while the host is part-way through reading an
   empty FIFO must not be lost.
 - **Firmware end to end:** each program is loaded over SPI and run. The UART output is decoded
-  at 115200 baud, the SPI controller talks to the SPI target, and the I2C controller reads a
+  at 115200 baud, the SPI controller talks to the SPI target in all four modes, the JTAG
+  controller reads the IDCODEs of a two-TAP chain and writes and reads one TAP's USER register
+  past the other in BYPASS, the WS2812 driver lights two LEDs, the 1-Wire controller reads a
+  device's ROM, the PS/2 host sends a command while the keyboard has keys to send, the SWD
+  controller connects and writes and reads a debug register, and the I2C controller reads a
   register from the I2C device with clock stretching on every bit. The UART receiver is fed
   bytes on `ui[3]`, the SPI target is driven by an SPI controller, and the I2C target is
   written to and read by the I2C controller firmware running in the emulator. A second
-  program is loaded without a reset in between.
+  program is loaded without a reset in between. 1-Wire and PS/2 run at a tenth of their clock
+  divider, with their bus models counting each clock as 200 ns: the chip as it would run from
+  a 5 MHz clock, in a tenth of the simulation time.
 
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 37 firmware
-mutants, 18 host-interface mutants and 27 engine mutants, and all 82 are caught.
+runs the tests. A change the tests do not catch is a gap in the tests. There are 79 firmware
+mutants, 18 host-interface mutants and 27 engine mutants, and all 124 are caught.
 
-It has found four real gaps, all now closed:
+It has found four real gaps in the tests, all now closed, and one instruction that did nothing
+(in `jtag.s`, now removed; see `docs/isa-notes.md`):
 
 - The I2C device model only stretched the clock before the ACK slot, so a program that ignored
   stretching on data bits passed. The model now stretches after every clock edge.
@@ -98,22 +136,50 @@ It has found four real gaps, all now closed:
 - A test wrote a setting while the engine was running and checked that it had not changed,
   but the value it wrote was the value already there. It now writes different values.
 
+Writing the bus models for the protocols added with the instruction set frozen found more:
+
+- The SPI device model accepted MOSI changing on the very edge that samples it, so a
+  controller built for the wrong mode passed. Found by running every build against every mode.
+- The PS/2 model's lines rose at once. With a rise time, a PS/2 mutant that dropped a wait
+  is caught, and a real bug in the program showed up (`docs/isa-notes.md`, PS/2).
+- The SWD model took the floating turnaround cycle after its own data for the start of a new
+  request. Its time keeping, and the 1-Wire bus's, drifted when stepped in 0.2 us ticks, which
+  showed up only end to end.
+
+## The Tiny Tapeout flow
+
+Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
+8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
+
+| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) |
+| --- | --- | --- |
+| Program memory | 32 instructions | 64 instructions |
+| Precheck | passed | passed |
+| Setup, hold, slew, capacitance, antenna violations | none | none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min |
+
+GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
+the layout to GitHub Pages, which is off while the repository is private.
+
+Locally:
+
+- `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
+  because the template calls the top-level file `project.v`.)
+- `make synth`: Yosys maps the chip to about 4,900 generic gates and flip-flops, with a
+  longest path of 28 gates. This is a rough guide only: it uses no IHP cells and does no
+  placement or routing.
+
 ## Not covered yet
 
-- The Tiny Tapeout flow has only been run on an earlier version (GitHub `gds` workflow,
-  commit `0f05106`: instruction set v1, 32 instructions of memory, 8x4 tiles, 20 ns clock).
-  That build passed: the precheck passed, there were no setup, hold, slew, capacitance or
-  antenna violations, and all 12 end-to-end tests of the time passed on the gate-level
-  netlist. Effective utilisation was 6.7%. The build took 70 minutes and the precheck 34.
-  The current version (v2, 64 instructions) has not been through the flow. Locally:
-  - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
-    because the template calls the top-level file `project.v`.)
-  - `make synth`: Yosys maps the chip to about 4,900 generic gates and flip-flops, with a
-    longest path of 28 gates. This is a rough guide only: it uses no IHP cells and does no
-    placement or routing.
 - No formal properties and no FPGA run.
 - The top level synchronises every input, so a program sees its inputs two clocks late. The
   emulator does not model this. The end-to-end tests run with it at each program's own clock
-  divider; a program running at one or two clocks per tick has to allow for it.
+  divider (a tenth of it for 1-Wire and PS/2); a program running at one or two clocks per tick
+  has to allow for it.
+- Only the PS/2 model gives its lines a rise time. The I2C and 1-Wire models, also open drain,
+  rise at once.
 - There is no driver for the demo board's RP2350 yet. `sw/pemu/host.py` builds the SPI bytes;
   sending them from MicroPython is not written.

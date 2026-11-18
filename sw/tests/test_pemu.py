@@ -382,3 +382,14 @@ def test_flag_sets_sticky_bits_for_the_host():
     assert emu.flags == 0b0001
     emu.run(3)
     assert emu.flags == 0b0101
+
+
+def test_defines_given_to_the_assembler_replace_the_programs_own():
+    source = ".side uo1\n.define EDGE high\n.define LEVEL 1\nwait LEVEL, ui0 side EDGE\nhalt: jmp halt"
+    assert isa.decode(assemble(source).words[0]) == Instr(isa.OP_WAIT, isa.WAIT_LEVEL | 0, side=isa.SIDE_HIGH)
+    replaced = assemble(source, {"EDGE": "low", "LEVEL": "low"})
+    assert isa.decode(replaced.words[0]) == Instr(isa.OP_WAIT, 0, side=isa.SIDE_LOW)
+    with pytest.raises(AsmError, match="no .define for EGDE"):
+        assemble(source, {"EGDE": "low"})
+    with pytest.raises(AsmError, match="expected a level"):
+        assemble(source, {"EDGE": "2"})

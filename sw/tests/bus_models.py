@@ -20,56 +20,73 @@ def set_uio_in(emu: Emu, bit: int, level: int) -> None:
 
 
 class SpiTarget:
-    """Mode 0, MSB-first SPI target.
+    """MSB-first SPI target in any of the four modes.
 
     Shifts out `responses` one byte after another and records the bytes it
     receives, grouped by CS-low period, in `transactions`.
+
+    The leading edge is SCK leaving its idle level (CPOL), the trailing edge
+    SCK returning to it. MOSI must be steady for at least a tick before the
+    edge that samples it. With CPHA 0 the target samples MOSI on the leading
+    edge and changes MISO on the trailing edge, and the first bit is on MISO as
+    soon as CS falls. With CPHA 1 it changes MISO on the leading edge and
+    samples on the trailing edge.
     """
 
-    def __init__(self, responses: bytes = b""):
+    def __init__(self, responses: bytes = b"", mode: int = 0):
+        self.cpol, self.cpha = mode >> 1, mode & 1
         self.responses = bytes(responses)
-        self._sent = 0  # response bytes fully shifted out
+        self._sent = 0  # response bytes the controller has read in full
         self.transactions: list[bytes] = []
         self.miso = 1
-        self._cs, self._sck = 1, 0
+        self._cs, self._sck = 1, self.cpol
         self._rx: list[int] = []
         self._shift = self._nbits = 0
         self._out = self._out_bits = 0
-        self._mosi_at_rise = 0
+        self._mosi_at_lead = 0
+        self._mosi = 0  # MOSI on the previous tick
 
-    def _load(self) -> None:
+    def _next_byte(self) -> None:
         self._out = self.responses[self._sent] if self._sent < len(self.responses) else 0xFF
         self._out_bits = 0
-        self.miso = self._out >> 7
+
+    def _present(self) -> None:
+        assert self._out_bits < 8, "more shift edges than bits"
+        self.miso = (self._out >> (7 - self._out_bits)) & 1
+        self._out_bits += 1
 
     def step(self, cs: int, sck: int, mosi: int) -> None:
+        idle = self.cpol
         if self._cs and not cs:  # CS falls: start of transaction
-            assert sck == 0, "SCK must idle low when CS falls (mode 0)"
+            assert sck == idle, f"SCK must idle {'high' if idle else 'low'} when CS falls (mode {2 * self.cpol + self.cpha})"
             self._rx, self._shift, self._nbits = [], 0, 0
-            self._load()
+            self._next_byte()
+            if not self.cpha:
+                self._present()
         elif not self._cs and cs:  # CS rises: end of transaction
-            assert sck == 0, "SCK must be low when CS rises"
+            assert sck == idle, "SCK must be at its idle level when CS rises"
             assert self._nbits == 0, "CS rose in the middle of a byte"
             self.transactions.append(bytes(self._rx))
             self.miso = 1
         elif not cs:
-            if sck and not self._sck:  # rising edge: sample MOSI
-                self._mosi_at_rise = mosi
+            leading = sck != self._sck and sck != idle
+            trailing = sck != self._sck and sck == idle
+            if leading:
+                self._mosi_at_lead = mosi
+            if (leading, trailing)[self.cpha]:  # sample MOSI
+                assert mosi == self._mosi, "MOSI changed on the sampling edge: no setup time"
                 self._shift = (self._shift << 1) | mosi
                 self._nbits += 1
                 if self._nbits == 8:
                     self._rx.append(self._shift)
                     self._shift = self._nbits = 0
-            elif self._sck and not sck:  # falling edge: shift MISO
-                self._out_bits += 1
-                if self._out_bits == 8:
-                    self._sent += 1
-                    self._load()
-                else:
-                    self.miso = (self._out >> (7 - self._out_bits)) & 1
-            elif sck:
-                assert mosi == self._mosi_at_rise, "MOSI changed while SCK was high"
-        self._cs, self._sck = cs, sck
+                    self._sent += 1  # the controller has now read the whole response byte
+                    self._next_byte()
+            elif (trailing, leading)[self.cpha]:  # shift MISO
+                self._present()
+            elif sck != idle:
+                assert mosi == self._mosi_at_lead, "MOSI changed between the leading and trailing edges"
+        self._cs, self._sck, self._mosi = cs, sck, mosi
 
 
 class I2cTarget:
@@ -174,6 +191,121 @@ class I2cTarget:
         self.sda_low = not self._out >> 7
 
 
+# IEEE 1149.1 TAP controller: state -> (next state if TMS is 0, if TMS is 1).
+TAP_NEXT = {
+    "Test-Logic-Reset": ("Run-Test/Idle", "Test-Logic-Reset"),
+    "Run-Test/Idle": ("Run-Test/Idle", "Select-DR-Scan"),
+    "Select-DR-Scan": ("Capture-DR", "Select-IR-Scan"),
+    "Capture-DR": ("Shift-DR", "Exit1-DR"),
+    "Shift-DR": ("Shift-DR", "Exit1-DR"),
+    "Exit1-DR": ("Pause-DR", "Update-DR"),
+    "Pause-DR": ("Pause-DR", "Exit2-DR"),
+    "Exit2-DR": ("Shift-DR", "Update-DR"),
+    "Update-DR": ("Run-Test/Idle", "Select-DR-Scan"),
+    "Select-IR-Scan": ("Capture-IR", "Test-Logic-Reset"),
+    "Capture-IR": ("Shift-IR", "Exit1-IR"),
+    "Shift-IR": ("Shift-IR", "Exit1-IR"),
+    "Exit1-IR": ("Pause-IR", "Update-IR"),
+    "Pause-IR": ("Pause-IR", "Exit2-IR"),
+    "Exit2-IR": ("Shift-IR", "Update-IR"),
+    "Update-IR": ("Run-Test/Idle", "Select-DR-Scan"),
+}
+
+
+class Tap:
+    """A JTAG test access port, following IEEE 1149.1, with three instructions.
+
+    BYPASS (all ones, and any code it does not know) selects a 1-bit register
+    that captures 0. IDCODE (1, selected by Test-Logic-Reset) captures
+    `idcode`. USER (2) selects a `user_length`-bit register that keeps what is
+    shifted into it. Capture-IR loads ...0001.
+
+    On the rising edge of TCK it samples TMS and TDI, captures or shifts, and
+    moves to its next state. On the falling edge it updates the IR or the USER
+    register in Update-IR / Update-DR, and puts the next bit on TDO in
+    Shift-IR / Shift-DR. `tdo` is None while TDO is not driven.
+
+    TMS and TDI must be steady on the tick before a rising edge and the tick
+    after it. `updates` logs ("ir", value) and ("dr", instruction, value).
+    """
+
+    IDCODE, USER = 1, 2
+
+    def __init__(self, idcode: int, ir_length: int = 4, user_length: int = 40):
+        assert idcode & 1, "bit 0 of an IDCODE is 1"
+        self.idcode, self.ir_length, self.user_length = idcode, ir_length, user_length
+        self.state = "Test-Logic-Reset"
+        self.ir = self.IDCODE
+        self.user = 0
+        self.tdo: int | None = None
+        self.updates: list = []
+        self._shift, self._length = 0, 1
+        self._tck, self._tms, self._tdi = 0, 1, 0
+        self._just_rose = False
+
+    def _selected(self) -> tuple[int, int]:
+        """The data register the IR selects: (captured value, length)."""
+        if self.ir == self.IDCODE:
+            return self.idcode, 32
+        if self.ir == self.USER:
+            return self.user, self.user_length
+        return 0, 1  # BYPASS
+
+    def step(self, tck: int, tms: int, tdi: int) -> None:
+        if self._just_rose:
+            assert (tms, tdi) == (self._tms, self._tdi), "TMS or TDI changed on the tick after a rising edge of TCK"
+            self._just_rose = False
+        if tck and not self._tck:
+            assert (tms, tdi) == (self._tms, self._tdi), "TMS or TDI changed on a rising edge of TCK"
+            self._rise(tms, tdi)
+            self._just_rose = True
+        elif self._tck and not tck:
+            self._fall()
+        self._tck, self._tms, self._tdi = tck, tms, tdi
+
+    def _rise(self, tms: int, tdi: int) -> None:
+        state = self.state
+        if state == "Test-Logic-Reset":
+            self.ir = self.IDCODE
+        elif state == "Capture-DR":
+            self._shift, self._length = self._selected()
+        elif state == "Capture-IR":
+            self._shift, self._length = 0b01, self.ir_length
+        elif state in ("Shift-DR", "Shift-IR"):
+            self._shift = (self._shift >> 1) | (tdi << (self._length - 1))
+        self.state = TAP_NEXT[state][tms]
+
+    def _fall(self) -> None:
+        if self.state == "Update-IR":
+            self.ir = self._shift
+            self.updates.append(("ir", self.ir))
+        elif self.state == "Update-DR":
+            if self.ir == self.USER:
+                self.user = self._shift
+            self.updates.append(("dr", self.ir, self._shift))
+        self.tdo = self._shift & 1 if self.state in ("Shift-DR", "Shift-IR") else None
+
+
+class TapChain:
+    """TAPs in a daisy chain: TDI goes into the first, TDO comes out of the last.
+
+    An undriven TDO between two TAPs reads as 1 (a pull-up).
+    """
+
+    def __init__(self, *taps: Tap):
+        self.taps = taps
+
+    @property
+    def tdo(self) -> int | None:
+        return self.taps[-1].tdo
+
+    def step(self, tck: int, tms: int, tdi: int) -> None:
+        # Each TAP's TDO only changes on a falling edge, so read them all first.
+        inputs = [tdi] + [1 if tap.tdo is None else tap.tdo for tap in self.taps[:-1]]
+        for tap, level in zip(self.taps, inputs):
+            tap.step(tck, tms, level)
+
+
 def uart_line(
     data: bytes, bit_ticks: float = 8.0, start: float = 20.0, gap: float = 0.0, bad_stop: frozenset = frozenset()
 ) -> list[int]:
@@ -202,27 +334,587 @@ def uart_line(
 
 
 def spi_controller_steps(
-    transactions: list[bytes], half: int, setup: int | None = None, gap: int = 0, idle: int = 20
+    transactions: list[bytes], half: int, setup: int | None = None, gap: int = 0, idle: int = 20, mode: int = 0
 ) -> list[tuple[int, int, int, bool]]:
-    """What an SPI controller (mode 0, MSB first) drives, tick by tick.
+    """What an SPI controller (MSB first, in the given mode) drives, tick by tick.
 
-    Each step is (cs, sck, mosi, sample). `sample` marks the tick on which SCK
-    rises, which is when the controller reads MISO. Every SCK phase lasts
-    `half` ticks; CS falls `setup` ticks before the first rising edge (`half`
-    by default); `gap` adds low time between bytes; CS is high for `idle` ticks
-    around each transaction.
+    Each step is (cs, sck, mosi, sample). `sample` marks the tick of the edge
+    on which the controller reads MISO: the leading edge with CPHA 0, the
+    trailing edge with CPHA 1. MOSI changes `half` ticks before the leading
+    edge with CPHA 0 and on the leading edge with CPHA 1. Every SCK phase lasts
+    `half` ticks; the first leading edge comes `setup` ticks after CS falls
+    (`half` by default); `gap` adds idle time between bytes; CS is high for
+    `idle` ticks around each transaction.
     """
-    steps = [(1, 0, 0, False)] * idle
+    pol, cpha = mode >> 1, mode & 1
+    act = 1 - pol
+    steps = [(1, pol, 0, False)] * idle
     for data in transactions:
-        mosi = 0
+        mosi, first = 0, True
         for index, byte in enumerate(data):
             for bit in range(7, -1, -1):
-                mosi = (byte >> bit) & 1
                 low = half
                 if bit == 7:
                     low = (half if setup is None else setup) if index == 0 else half + gap
-                steps += [(0, 0, mosi, False)] * low
-                steps += [(0, 1, mosi, True)] + [(0, 1, mosi, False)] * (half - 1)
-        steps += [(0, 0, mosi, False)] * half
-        steps += [(1, 0, 0, False)] * idle
+                if cpha:
+                    steps += [(0, pol, mosi, not first)] + [(0, pol, mosi, False)] * (low - 1)
+                    mosi = (byte >> bit) & 1
+                    steps += [(0, act, mosi, False)] * half
+                else:
+                    mosi = (byte >> bit) & 1
+                    steps += [(0, pol, mosi, False)] * low
+                    steps += [(0, act, mosi, True)] + [(0, act, mosi, False)] * (half - 1)
+                first = False
+        steps += [(0, pol, mosi, bool(cpha))] + [(0, pol, mosi, False)] * (half - 1)
+        steps += [(1, pol, 0, False)] * idle
     return steps
+
+
+class Ws2812Chain:
+    """WS2812B LEDs in a chain, fed the data line one level per tick of `tick_ns`.
+
+    Each bit is judged by the WS2812B datasheet, with its 150 ns tolerance:
+    a 0 is high 250-550 ns then low 700-1000 ns, a 1 is high 650-950 ns then
+    low 300-600 ns. Low for 50 us or more is a reset: the first LED keeps the
+    first 24 bits, the next LED the next 24, and so on, and all of them show
+    what they got. Anything else fails an assertion. `colours` holds each LED's
+    (green, red, blue), None until it has been set; `frames` counts resets that
+    followed data.
+    """
+
+    HIGH = {0: (250, 550), 1: (650, 950)}
+    LOW = {0: (700, 1000), 1: (300, 600)}
+    RESET_NS = 50_000
+
+    def __init__(self, count: int, tick_ns: float):
+        self.count, self.tick_ns = count, tick_ns
+        self.colours: list[tuple[int, int, int] | None] = [None] * count
+        self.frames = 0
+        self._level, self._run = 0, 0  # current level and how many ticks it has lasted
+        self._bits: list[int] = []
+        self._last: int | None = None  # the bit whose low time is being measured
+
+    def step(self, level: int) -> None:
+        if level == self._level:
+            self._run += 1
+            if not level and self._run * self.tick_ns >= self.RESET_NS and (self._bits or self._last is not None):
+                self._latch()
+            return
+        ns = self._run * self.tick_ns
+        if level:  # a low period ended
+            if self._last is not None:
+                lo, hi = self.LOW[self._last]
+                assert lo <= ns <= hi, f"low for {ns:.0f} ns after a {self._last}: outside {lo}-{hi} ns"
+                self._last = None
+        else:  # a high pulse ended: that is a bit
+            bit = next((b for b, (lo, hi) in self.HIGH.items() if lo <= ns <= hi), None)
+            assert bit is not None, f"a high pulse of {ns:.0f} ns is neither a 0 nor a 1"
+            self._bits.append(bit)
+            self._last = bit
+        self._level, self._run = level, 1
+
+    def _latch(self) -> None:
+        bits, self._bits, self._last = self._bits, [], None
+        for led in range(self.count):
+            chunk = bits[24 * led : 24 * led + 24]
+            if len(chunk) < 24:
+                break
+            g, r, b = (int("".join(map(str, chunk[i : i + 8])), 2) for i in (0, 8, 16))
+            self.colours[led] = (g, r, b)
+        self.frames += 1
+
+
+def onewire_crc(data: bytes) -> int:
+    """The 1-Wire CRC, bit by bit (the host code uses a table)."""
+    crc = 0
+    for byte in data:
+        for i in range(8):
+            mix = (crc ^ (byte >> i)) & 1
+            crc >>= 1
+            if mix:
+                crc ^= 0x8C
+    return crc
+
+
+class OneWireDevice:
+    """A 1-Wire device: ROM commands, and an 8-byte scratchpad like a DS18B20's.
+
+    ROM commands: READ ROM (0x33), MATCH ROM (0x55), SKIP ROM (0xCC) and SEARCH
+    ROM (0xF0). Once selected: WRITE SCRATCHPAD (0x4E) stores bytes from byte 0
+    on, READ SCRATCHPAD (0xBE) sends the 8 bytes and their CRC.
+
+    After a reset it waits `wait_us` and then pulls low for `low_us` (the
+    presence pulse; the standard allows 15-60 and 60-240). To send a 0 it holds
+    the bus low for `hold_us` from the master's falling edge; the standard
+    promises at least 15.
+    """
+
+    def __init__(self, serial: int, family: int = 0x28, wait_us: float = 30, low_us: float = 120, hold_us: float = 30):
+        body = bytes([family]) + serial.to_bytes(6, "little")
+        self.rom = body + bytes([onewire_crc(body)])
+        self.wait_us, self.low_us, self.hold_us = wait_us, low_us, hold_us
+        self.scratchpad = bytearray(8)
+        self.commands: list[int] = []  # ROM and function command bytes received
+        self._session = None
+        self._want = None  # what the session waits for: "recv", ("send", bit), or None when idle
+        self._low = (0.0, 0.0)  # the device holds the bus low from, until
+
+    def holding(self, now: float) -> bool:
+        return self._low[0] <= now < self._low[1]
+
+    def on_reset(self, now: float) -> None:
+        self._low = (now + self.wait_us, now + self.wait_us + self.low_us)
+        self._session = self._run()
+        self._want = next(self._session)
+
+    def on_fall(self, now: float) -> None:
+        if self._want == ("send", 0):
+            self._low = (now, now + self.hold_us)
+
+    def on_slot(self, written: int) -> None:
+        if self._want is None:
+            return
+        if self._want != "recv":
+            assert written == 1, "the master held the bus low through a slot in which the device sends"
+        try:
+            self._want = self._session.send(written if self._want == "recv" else None)
+        except StopIteration:
+            self._want = None
+
+    def _recv(self, bits: int):
+        value = 0
+        for i in range(bits):
+            value |= (yield "recv") << i
+        return value
+
+    def _send(self, data: bytes):
+        for byte in data:
+            for i in range(8):
+                yield ("send", (byte >> i) & 1)
+
+    def _run(self):
+        rom = int.from_bytes(self.rom, "little")
+        command = yield from self._recv(8)
+        self.commands.append(command)
+        if command == 0x33:
+            yield from self._send(self.rom)
+        elif command == 0x55:
+            if (yield from self._recv(64)) != rom:
+                return
+        elif command == 0xF0:
+            for i in range(64):
+                bit = (rom >> i) & 1
+                yield ("send", bit)
+                yield ("send", bit ^ 1)
+                if (yield "recv") != bit:
+                    return
+            return
+        elif command != 0xCC:
+            return
+        function = yield from self._recv(8)
+        self.commands.append(function)
+        if function == 0x4E:
+            for i in range(8):
+                self.scratchpad[i] = yield from self._recv(8)
+        elif function == 0xBE:
+            yield from self._send(bytes(self.scratchpad) + bytes([onewire_crc(self.scratchpad)]))
+
+
+class OneWireBus:
+    """A 1-Wire bus with a pull-up, the master's pin and some devices.
+
+    Each tick: read `level()` (the bus as it is now), then `step(master_low)`
+    with whether the master pulls low for the coming tick. Times are in us.
+    The master's pulses are checked against the standard-speed timings: a
+    reset is low for 480-960 us and the next slot starts at least 480 us after
+    it ends; a slot is low for 1-15 us (a 1, or a read) or 60-120 us (a 0),
+    slots start at least 60 us apart, and the bus is high for at least 1 us
+    between them.
+    """
+
+    def __init__(self, *devices: OneWireDevice, tick_us: float):
+        self.devices, self.tick_us = devices, tick_us
+        self.now, self._ticks = 0.0, 0  # now is ticks * tick_us, so that 0.2 us ticks do not drift
+        self.resets = 0
+        self._master_low = False
+        self._fell = self._rose = 0.0
+        self._next_slot = 0.0  # earliest time the next slot may start
+
+    def level(self) -> int:
+        if self._master_low or any(d.holding(self.now) for d in self.devices):
+            return 0
+        return 1
+
+    def step(self, master_low: bool) -> None:
+        now = self.now
+        if master_low and not self._master_low:
+            assert now - self._rose >= 1, "the bus must be high for 1 us between slots"
+            assert now >= self._next_slot, f"slot starts {self._next_slot - now:.0f} us too early"
+            self._fell = now
+            for d in self.devices:
+                d.on_fall(now)
+        elif self._master_low and not master_low:
+            low = now - self._fell
+            self._rose = now
+            if low >= 480:
+                assert low <= 960, f"reset pulse of {low:.0f} us is longer than 960"
+                self.resets += 1
+                self._next_slot = now + 480
+                for d in self.devices:
+                    d.on_reset(now)
+            else:
+                if 1 <= low <= 15:
+                    written = 1
+                elif 60 <= low <= 120:
+                    written = 0
+                else:
+                    raise AssertionError(f"a slot low for {low:.0f} us is neither a 1 nor a 0")
+                self._next_slot = self._fell + 60
+                for d in self.devices:
+                    d.on_slot(written)
+        self._master_low = master_low
+        self._ticks += 1
+        self.now = self._ticks * self.tick_us
+
+
+def ps2_keyboard_replies(byte: int) -> list[int]:
+    """What a keyboard sends back for a command byte."""
+    if byte == 0xFF:  # reset: acknowledge, then the self-test passed
+        return [0xFA, 0xAA]
+    if byte == 0xEE:  # echo
+        return [0xEE]
+    return [0xFA]
+
+
+class Ps2Device:
+    """A PS/2 device (keyboard or mouse) on open-drain CLK and DATA lines with pull-ups.
+
+    Each tick: read `lines()` (CLK and DATA as they are now), then `step()`
+    with what the host pulls low for the coming tick. Times are in us; the
+    device's clock has `half_us` low and high (30-50 in the standard).
+
+    Sending (the bytes in `queue`): it waits for both lines to be high for
+    50 us, then clocks out a frame, setting DATA in the middle of each high
+    phase. If the host holds CLK low before the 11th clock it aborts, counts it
+    in `aborts`, and sends the byte again later. Bytes it sent in full go to
+    `sent`. `bad_parity` and `bad_stop` hold indices into `sent` order of bytes
+    to send with a wrong parity or stop bit.
+
+    Receiving: after the host has held CLK low for at least 100 us, pulled DATA
+    low and released CLK, it clocks in 8 data bits, parity and stop, reading
+    DATA in the middle of each high phase, then acknowledges by holding DATA
+    low through an 11th clock (unless `ack` is False). It checks the parity and
+    the stop bit, keeps the byte in `received` and queues `replies(byte)`.
+
+    The host must not change DATA while the device holds CLK high in a frame,
+    nor pull DATA low on its own.
+
+    A released line takes `rise_us` to rise: a pull-up charging the cable. So
+    the host reads a line as low for a while after letting go of it.
+    """
+
+    def __init__(self, tick_us: float, half_us: float = 40, send: bytes = b"", replies=ps2_keyboard_replies,
+                 ack: bool = True, bad_parity=(), bad_stop=(), rise_us: float = 5):
+        self.tick_us, self.half_us, self.rise_us = tick_us, half_us, rise_us
+        self.queue = list(send)
+        self.replies, self.ack = replies, ack
+        self.bad_parity, self.bad_stop = set(bad_parity), set(bad_stop)
+        self.sent: list[int] = []
+        self.received: list[int] = []
+        self.aborts = 0
+        self.clk_low = self.data_low = False  # what the device itself pulls low
+        self._host = (False, False)  # what the host pulls low: (CLK, DATA)
+        self._host_clk_since = 0.0  # when the host last started pulling CLK low
+        self.now, self._ticks = 0.0, 0  # now is ticks * tick_us, so that 0.2 us ticks do not drift
+        self._pulled = (False, False)  # whether anyone pulls CLK, DATA low
+        self._released = [-1e9, -1e9]  # when each line was last let go
+        self._proc = self._main()
+
+    def lines(self) -> tuple[int, int]:
+        host_clk, host_data = self._host
+        pulled = (host_clk or self.clk_low, host_data or self.data_low)
+        return tuple(int(not low and self.now - self._released[i] >= self.rise_us - 1e-9) for i, low in enumerate(pulled))
+
+    def _track(self) -> None:
+        pulled = (self._host[0] or self.clk_low, self._host[1] or self.data_low)
+        for i in (0, 1):
+            if self._pulled[i] and not pulled[i]:
+                self._released[i] = self.now
+        self._pulled = pulled
+
+    def step(self, host_clk_low: bool, host_data_low: bool) -> None:
+        if host_clk_low and not self._host[0]:
+            self._host_clk_since = self.now
+        self._host = (host_clk_low, host_data_low)
+        self._track()
+        next(self._proc)
+        self._track()
+        self._ticks += 1
+        self.now = self._ticks * self.tick_us
+
+    def _wait(self, us: float, data_from_host: bool = False):
+        """Let `us` pass. Unless the host may drive DATA now, it must leave it alone."""
+        end = self.now + us
+        while self.now < end - 1e-9:
+            if not data_from_host:
+                assert not self._host[1], "the host pulled DATA low outside a request to send"
+            yield
+
+    def _main(self):
+        idle_since = self.now
+        while True:
+            clk, data = self.lines()
+            if not clk:
+                yield from self._inhibited()
+                idle_since = self.now
+            elif self.queue and self.now - idle_since >= 50:
+                yield from self._transmit()
+                idle_since = self.now
+            else:
+                assert not self._host[1], "the host pulled DATA low without holding CLK low first"
+                yield
+
+    def _inhibited(self):
+        while not self.lines()[0]:
+            yield
+        if self._host[1]:  # DATA low as CLK is released: a request to send
+            held = self.now - self._host_clk_since
+            assert held >= 100, f"CLK held low for only {held:.0f} us before a request to send"
+            yield from self._receive()
+
+    def _transmit(self):
+        byte = self.queue[0]
+        index = len(self.sent)
+        parity = 1 ^ (bin(byte).count("1") & 1)
+        bits = [0] + [(byte >> i) & 1 for i in range(8)]
+        bits += [parity ^ (index in self.bad_parity), 0 if index in self.bad_stop else 1]
+        half = self.half_us
+        for i, bit in enumerate(bits):
+            self.data_low = not bit
+            yield from self._wait(half / 2)
+            if not self.lines()[0]:  # the host is holding the clock: give up for now
+                self.data_low = False
+                self.aborts += 1
+                return
+            self.clk_low = True
+            yield from self._wait(half)
+            self.clk_low = False
+            yield from self._wait(self.rise_us + self.tick_us)
+            if not self.lines()[0] and i < 10:  # still low: the host is holding it
+                self.data_low = False
+                self.aborts += 1
+                return
+            yield from self._wait(half / 2 - self.rise_us - self.tick_us)
+        self.data_low = False
+        self.queue.pop(0)
+        self.sent.append(byte)
+
+    def _receive(self):
+        half = self.half_us
+        yield from self._wait(half, data_from_host=True)
+        bits = []
+        for _ in range(10):  # 8 data bits, parity, stop
+            self.clk_low = True
+            yield from self._wait(half, data_from_host=True)  # the host sets DATA now
+            self.clk_low = False
+            yield from self._wait(self.rise_us, data_from_host=True)
+            level = None
+            end = self.now + half - self.rise_us
+            while self.now < end - 1e-9:
+                clk, data = self.lines()
+                assert clk, "the host held CLK low while the device was clocking a byte in"
+                assert level is None or data == level, "the host changed DATA while CLK was high"
+                level = data
+                yield
+            bits.append(level)
+        byte = sum(bit << i for i, bit in enumerate(bits[:8]))
+        assert bits[8] == 1 ^ (bin(byte).count("1") & 1), f"wrong parity on {byte:#04x} from the host"
+        assert bits[9] == 1, "no stop bit from the host"
+        if self.ack:
+            self.data_low = True
+        self.clk_low = True
+        yield from self._wait(half, data_from_host=True)
+        self.clk_low = False
+        yield from self._wait(half / 2, data_from_host=True)
+        self.data_low = False
+        self.received.append(byte)
+        self.queue.extend(self.replies(byte))
+
+
+class SwdTarget:
+    """An ARM SWD debug port (ADIv5) with one MEM-AP in front of a word memory.
+
+    Each tick: read `swdio()` (the line as it is now), then `step(swclk, host)`
+    with SWCLK and what the host drives on SWDIO (None while released). The
+    target reads SWDIO on the rising edge of SWCLK and changes it just after.
+
+    It starts in JTAG mode. It switches to SWD on at least 50 ones, the
+    sequence 0xE79E, then a line reset (at least 50 ones); the first request
+    after a line reset must read DPIDR. A request with a bad start, stop, park
+    or parity bit is a protocol error: the target stops answering until a line
+    reset. AP reads are posted: an AP read returns the previous AP read's
+    result, and RDBUFF the latest. DRW accesses go to `memory` at TAR, and TAR
+    goes up by 4 if CSW asks for it. The first `waits` AP accesses are answered
+    WAIT; an access to an AP other than 0 is answered FAULT; `bad_parity`
+    corrupts the parity of the next read.
+
+    The host must hold SWDIO steady on the tick of each rising edge, and never
+    drive it while the target does.
+    """
+
+    IDR_VALUE = 0x2477_0011  # made up
+
+    def __init__(self, dpidr: int = 0x1BA0_2477, waits: int = 0):
+        self.dpidr = dpidr
+        self.memory: dict[int, int] = {}
+        self.waits = waits
+        self.bad_parity = False
+        self.mode = "jtag"
+        self.transfers: list[tuple] = []  # ("DP" | "AP", "r" | "w", address, value, ack)
+        self.ctrl_stat = self.select = 0
+        self.csw, self.tar = 0, 0
+        self.rdbuff = 0
+        self._sclk = 1
+        self._host_prev: int | None = None
+        self._drive: int | None = None  # what the target drives on SWDIO
+        self._ones = 0  # consecutive ones read
+        self._select_bits: list[int] | None = None  # bits of the JTAG-to-SWD sequence so far
+        self._request: list[int] | None = None
+        self._script: list = []  # one action per rising edge to come
+        self._locked = False
+        self._first = True  # the next request is the first after a line reset
+
+    def swdio(self) -> int:
+        return 1 if self._drive is None else self._drive
+
+    def step(self, swclk: int, host: int | None) -> None:
+        if host is not None:
+            assert self._drive is None, "the host drove SWDIO while the target was driving it"
+        if swclk and not self._sclk:
+            assert host == self._host_prev, "SWDIO changed on a rising edge of SWCLK"
+            self._rise(self.swdio() if host is None else host)
+        self._sclk, self._host_prev = swclk, host
+
+    def _rise(self, bit: int) -> None:
+        ones_before = self._ones
+        self._ones = self._ones + 1 if bit else 0
+        if self._script:
+            action = self._script.pop(0)
+            action(bit)
+            return
+        if self.mode == "jtag":  # waiting for 50 ones, then 0xE79E (which starts with a 0)
+            if self._select_bits is None:
+                if not bit and ones_before >= 50:
+                    self._select_bits = [bit]
+                return
+            self._select_bits.append(bit)
+            if len(self._select_bits) == 16:
+                if sum(b << i for i, b in enumerate(self._select_bits)) == 0xE79E:
+                    self.mode = "switching"  # a line reset finishes the switch
+                self._select_bits = None
+            return
+        if self._ones >= 50:
+            self.mode, self._locked, self._first, self._request = "swd", False, True, None
+            return
+        if self.mode != "swd" or self._locked:
+            return
+        if self._request is None:
+            if bit:
+                self._request = [1]
+            return
+        self._request.append(bit)
+        if len(self._request) == 8:
+            self._handle(self._request)
+            self._request = None
+
+    def _handle(self, req: list[int]) -> None:
+        start, ap, read, a2, a3, par, stop, park = req
+        if not (start == 1 and stop == 0 and park == 1 and par == (ap ^ read ^ a2 ^ a3)):
+            self._locked = True
+            return
+        addr = (a2 << 2) | (a3 << 3)
+        if self._first:
+            assert (ap, read, addr) == (0, 1, 0), "the first transfer after a line reset must read DPIDR"
+            self._first = False
+        kind = "AP" if ap else "DP"
+        ack = 0b001
+        if ap and self.select >> 24:
+            ack = 0b100
+        elif ap and self.waits:
+            self.waits -= 1
+            ack = 0b010
+        script = [self._out((ack >> i) & 1) for i in range(3)]
+        turnaround = lambda bit: None  # noqa: E731  (the line floats high; it is not a start bit)
+        if ack != 0b001:
+            self.transfers.append((kind, "r" if read else "w", addr, None, ack))
+            script += [self._out(None), turnaround]
+        elif read:
+            value = self._read(ap, addr)
+            self.transfers.append((kind, "r", addr, value, ack))
+            check = (bin(value).count("1") & 1) ^ self.bad_parity
+            self.bad_parity = False
+            script += [self._out((value >> i) & 1) for i in range(32)] + [self._out(check), self._out(None), turnaround]
+        else:
+            script += [self._out(None), turnaround]
+            got: list[int] = []
+
+            def take(bit: int) -> None:
+                got.append(bit)
+                if len(got) == 33:
+                    value = sum(b << i for i, b in enumerate(got[:32]))
+                    assert got[32] == bin(value).count("1") & 1, f"write of {value:#010x} has the wrong parity"
+                    self.transfers.append((kind, "w", addr, value, ack))
+                    self._write(ap, addr, value)
+
+            script += [take] * 33
+        self._script = script
+
+    def _out(self, level: int | None):
+        def action(bit: int) -> None:
+            self._drive = level
+        return action
+
+    def _read(self, ap: bool, addr: int) -> int:
+        if not ap:
+            if addr == 0x0:
+                return self.dpidr
+            if addr == 0x4:
+                power = self.ctrl_stat & 0x5000_0000
+                return self.ctrl_stat | (power << 1)  # each power-up request is acknowledged at once
+            if addr == 0xC:
+                return self.rdbuff
+            return 0
+        previous = self.rdbuff
+        self.rdbuff = self._ap_access(addr, None)
+        return previous
+
+    def _write(self, ap: bool, addr: int, value: int) -> None:
+        if not ap:
+            if addr == 0x4:
+                self.ctrl_stat = value & 0x5000_0000
+            elif addr == 0x8:
+                self.select = value
+            return
+        self._ap_access(addr, value)
+
+    def _ap_access(self, addr: int, value: int | None) -> int:
+        reg = ((self.select >> 4) & 0xF) << 4 | addr
+        if reg == 0x00:
+            if value is not None:
+                self.csw = value
+            return self.csw
+        if reg == 0x04:
+            if value is not None:
+                self.tar = value
+            return self.tar
+        if reg == 0x0C:
+            address = self.tar
+            if (self.csw >> 4) & 3 == 1:
+                self.tar = (self.tar + 4) & 0xFFFF_FFFF
+            if value is not None:
+                self.memory[address] = value
+                return value
+            return self.memory.get(address, 0)
+        if reg == 0xFC:
+            return self.IDR_VALUE
+        return 0

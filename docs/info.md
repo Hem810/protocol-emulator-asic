@@ -21,7 +21,9 @@ The host loads the program over SPI and exchanges bytes with it through two 4-by
 from the host to the program, one back.
 
 The repository has the assembler, a tick-accurate emulator and tested firmware (`sw/`): a UART
-transmitter and receiver, an SPI controller and target, and an I2C controller and target. The
+transmitter and receiver, an SPI controller and target in all four modes, an I2C controller
+and target, a JTAG controller, a WS2812 LED driver, a 1-Wire controller, a PS/2 host and an
+SWD debug probe. The
 RTL is checked against the emulator tick by tick (`docs/verification.md`).
 
 ### Pins
@@ -90,4 +92,12 @@ be read back from the FIFO.
 
 None for the UART programs. SPI and I2C devices connect to the bidirectional Pmod
 (`uio[0..3]`, in the Tiny Tapeout pinout for each). I2C needs pull-ups on `uio[2]` and
-`uio[3]`, and an SPI device wants a pull-up on its CS (`uio[0]`).
+`uio[3]`, and an SPI device wants a pull-up on its CS (`uio[0]`). JTAG uses the same four
+pins as SPI: TMS on `uio[0]` (with a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on
+`uio[3]`.
+
+- WS2812 LEDs take their data from `uo[0]`. LEDs run from 5 V want a level shifter on it.
+- 1-Wire: the bus on `uio[0]`, with a 4.7k pull-up to 3.3 V.
+- PS/2: CLK on `uio[0]` and DATA on `uio[1]`. The device runs at 5 V with open-drain lines, so
+  fit a level shifter with the pull-ups on the device side.
+- SWD: SWCLK on `uio[0]`, SWDIO on `uio[1]`, for a target at 3.3 V.

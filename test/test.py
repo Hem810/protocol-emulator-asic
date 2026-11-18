@@ -17,11 +17,27 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
 import test_i2c_target as i2c_link  # noqa: E402
-from bus_models import I2cTarget, SpiTarget, set_uio_in, spi_controller_steps, uio_drive  # noqa: E402
+from bus_models import (  # noqa: E402
+    I2cTarget,
+    OneWireBus,
+    OneWireDevice,
+    Ps2Device,
+    SpiTarget,
+    SwdTarget,
+    Tap,
+    TapChain,
+    Ws2812Chain,
+    set_uio_in,
+    spi_controller_steps,
+    uio_drive,
+)
+from pemu import onewire, swd  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
+from pemu.jtag import Jtag  # noqa: E402
 from test_i2c import ADDR, REGISTER_READ  # noqa: E402
+from test_spi import mode_defines as spi_controller_mode  # noqa: E402
 
 CS_N, SCK, MOSI = 5, 6, 7  # ui_in bits of the host SPI
 MISO = 7  # uo_out bit of the host SPI
@@ -31,8 +47,8 @@ UART_RX = 3  # ui_in bit, as in uart_rx.s
 ECHO = "loop: pull\nmov isr, osr\npush\njmp loop"  # returns every byte it is sent
 
 
-def firmware(name: str):
-    return assemble((ROOT / "sw" / "programs" / name).read_text())
+def firmware(name: str, defines: dict | None = None):
+    return assemble((ROOT / "sw" / "programs" / name).read_text(), defines)
 
 
 class Chip:
@@ -153,11 +169,52 @@ def uio_level(dut, bit: int, pull: int) -> int:
 
 
 async def attach_spi_target(dut, target: SpiTarget) -> None:
-    """SPI device on uio[0..3] (CS, MOSI, MISO, SCK), with a pull-up on CS."""
+    """SPI device on uio[0..3] (CS, MOSI, MISO, SCK), with a pull-up on CS and SCK pulled to its idle level."""
     while True:
         await FallingEdge(dut.clk)
-        target.step(uio_level(dut, 0, 1), uio_level(dut, 3, 0), uio_level(dut, 1, 0))
+        target.step(uio_level(dut, 0, 1), uio_level(dut, 3, target.cpol), uio_level(dut, 1, 0))
         dut.uio_in.value = target.miso << 2
+
+
+async def attach_jtag_chain(dut, chain: TapChain) -> None:
+    """JTAG chain on uio[0..3] (TMS, TDI, TDO, TCK), with a pull-up on TMS and on TDO."""
+    while True:
+        await FallingEdge(dut.clk)
+        chain.step(uio_level(dut, 3, 0), uio_level(dut, 0, 1), uio_level(dut, 1, 0))
+        dut.uio_in.value = (1 if chain.tdo is None else chain.tdo) << 2
+
+
+async def attach_ws2812(dut, chain: Ws2812Chain) -> None:
+    """WS2812 LEDs on uo[0]."""
+    while True:
+        await FallingEdge(dut.clk)
+        chain.step(int(dut.uo_out.value) & 1)
+
+
+async def attach_onewire(dut, bus: OneWireBus) -> None:
+    """1-Wire bus on uio[0], with a pull-up."""
+    while True:
+        await FallingEdge(dut.clk)
+        bus.step(uio_level(dut, 0, 1) == 0)
+        dut.uio_in.value = bus.level()
+
+
+async def attach_ps2(dut, device: Ps2Device) -> None:
+    """PS/2 device on uio[0] (CLK) and uio[1] (DATA), with pull-ups."""
+    while True:
+        await FallingEdge(dut.clk)
+        device.step(uio_level(dut, 0, 1) == 0, uio_level(dut, 1, 1) == 0)
+        clk, data = device.lines()
+        dut.uio_in.value = clk | (data << 1)
+
+
+async def attach_swd(dut, target: SwdTarget) -> None:
+    """SWD target on uio[0] (SWCLK) and uio[1] (SWDIO), with a pull-up on SWDIO."""
+    while True:
+        await FallingEdge(dut.clk)
+        driven = (int(dut.uio_oe.value) >> 1) & 1
+        target.step(uio_level(dut, 0, 1), (int(dut.uio_out.value) >> 1) & 1 if driven else None)
+        dut.uio_in.value = target.swdio() << 1
 
 
 async def attach_i2c_target(dut, target: I2cTarget) -> None:
@@ -298,18 +355,106 @@ async def test_uart_tx(dut):
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
-async def test_spi_controller(dut):
+@cocotb.parametrize(mode=[0, 1, 2, 3])
+async def test_spi_controller(dut, mode):
     chip = Chip(dut)
     await chip.reset()
     responses = b"\xa0\xa1\xa2"
-    target = SpiTarget(responses)
+    target = SpiTarget(responses, mode)
     cocotb.start_soon(attach_spi_target(dut, target))
-    await chip.start(firmware("spi_controller.s"))
+    await chip.start(firmware("spi_controller.s", spi_controller_mode(mode)))
 
     sent = b"\x9f\x00\x01"
     assert await chip.exchange(bytes([len(sent) - 1]) + sent, len(sent)) == responses
     await ClockCycles(dut.clk, 200)  # let CS rise
     assert target.transactions == [sent]
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_jtag(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    a, b = Tap(0x2BADC0DF, user_length=20), Tap(0x1F00D5E1, ir_length=5)
+    cocotb.start_soon(attach_jtag_chain(dut, TapChain(a, b)))
+    await chip.start(firmware("jtag.s"))
+
+    j = Jtag()
+    j.reset()
+    ids = j.dr_scan(0, 64)
+    j.ir_scan((Tap.USER << 5) | 0b11111, 9)  # b in BYPASS, a selects USER
+    j.dr_scan((0xC0FFE << 1) | 1, 21)
+    back = j.dr_scan(0, 21)
+    values = j.decode(await chip.exchange(j.commands(), j.reply_length))
+    assert values[ids] == (0x2BADC0DF << 32) | 0x1F00D5E1
+    assert values[back] >> 1 == 0xC0FFE
+    assert a.user == 0 and a.state == b.state == "Run-Test/Idle"
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_ws2812(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    chain = Ws2812Chain(2, tick_ns=20)  # stepped every clock
+    cocotb.start_soon(attach_ws2812(dut, chain))
+    await chip.start(firmware("ws2812.s"))
+    colours = [(0xFF, 0x00, 0x80), (0x01, 0xFE, 0x55)]
+    # The host keeps the FIFO topped up through the SPI interface; a gap would fail the LED model.
+    await chip.exchange(bytes(c for colour in colours for c in colour), 0)
+    await ClockCycles(dut.clk, 80 * 6 * 6 + 60_000 // 20)
+    assert chain.colours == colours
+
+
+# 1-Wire and PS/2 run at a tenth of their clock divider here, and their bus
+# models count each 20 ns clock as 200 ns: the chip as it would run from a
+# 5 MHz clock. The protocol timing is the same; the simulation is ten times shorter.
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_onewire(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    device = OneWireDevice(0x1B81C, family=0x02)
+    cocotb.start_soon(attach_onewire(dut, OneWireBus(device, tick_us=0.2)))
+    prog = firmware("onewire.s")
+    prog.clkdiv //= 10
+    await chip.start(prog)
+    reply = await chip.exchange(onewire.RESET + onewire.touch(0x33) + onewire.touch(0xFF) * 8, 10)  # READ ROM
+    assert onewire.present(reply[0])
+    assert bytes(onewire.touched(r) for r in reply[2:]) == device.rom
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_ps2_host(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    device = Ps2Device(tick_us=0.2, half_us=40)
+    cocotb.start_soon(attach_ps2(dut, device))
+    prog = firmware("ps2_host.s")
+    prog.clkdiv //= 10
+    await chip.start(prog)
+    device.queue += [0x1C, 0xF0]  # keys pressed once the program runs; earlier ones would be lost
+    reply = await chip.exchange(b"\xed", 3)  # a command, while the keyboard has keys to send
+    assert device.received == [0xED]
+    assert sorted(reply) == sorted(b"\x1c\xf0\xfa")
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_swd(dut):
+    chip = Chip(dut)
+    await chip.reset()
+    target = SwdTarget()
+    cocotb.start_soon(attach_swd(dut, target))
+    await chip.start(firmware("swd.s"))
+    ones = swd.drive((1 << 56) - 1, 56)
+    stream = ones + swd.drive(swd.JTAG_TO_SWD, 16) + ones + swd.drive(0, 8)
+    # Read DPIDR, write CTRL/STAT, read it back; the target always answers OK.
+    stream += swd.drive(swd.request(swd.DP, True, swd.DPIDR), 8) + swd.read(4) + swd.read(34) + swd.drive(0, 8)
+    stream += swd.drive(swd.request(swd.DP, False, swd.CTRL_STAT), 8) + swd.read(4)
+    stream += swd.read(1) + swd.drive(0x5000_0000, 33) + swd.drive(0, 8)
+    stream += swd.drive(swd.request(swd.DP, True, swd.CTRL_STAT), 8) + swd.read(4) + swd.read(34) + swd.drive(0, 8)
+    reply = await chip.exchange(stream, 14)
+    assert swd.bits_of(reply[1:6], 34) & 0xFFFF_FFFF == target.dpidr
+    assert swd.bits_of(reply[9:14], 34) & 0xFFFF_FFFF == 0xF000_0000
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")

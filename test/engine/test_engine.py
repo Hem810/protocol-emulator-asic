@@ -22,12 +22,29 @@ from cocotb.triggers import ClockCycles, FallingEdge
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
-from bus_models import I2cTarget, SpiTarget, spi_controller_steps, uart_line, uio_drive  # noqa: E402
+from bus_models import (  # noqa: E402
+    I2cTarget,
+    OneWireBus,
+    OneWireDevice,
+    Ps2Device,
+    SpiTarget,
+    SwdTarget,
+    Tap,
+    TapChain,
+    Ws2812Chain,
+    spi_controller_steps,
+    uart_line,
+    uio_drive,
+)
+from pemu import onewire, swd  # noqa: E402
 from pemu import isa  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
 from pemu.isa import Instr, Program  # noqa: E402
+from pemu.jtag import Jtag  # noqa: E402
 from test_i2c import ADDR, REGISTER_READ  # noqa: E402
+from test_spi import mode_defines as spi_controller_mode  # noqa: E402
+from test_spi_target import mode_defines as spi_target_mode  # noqa: E402
 
 PROG_SIZE = 64  # 2**ADDR_W in tb_core.v
 STALLERS = ("wait", "pull", "peek", "push")
@@ -220,8 +237,8 @@ def start_clock(dut) -> None:
     cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())  # 50 MHz
 
 
-def load(name: str, clkdiv: int | None) -> Program:
-    prog = assemble((ROOT / "sw" / "programs" / name).read_text())
+def load(name: str, clkdiv: int | None, defines: dict | None = None) -> Program:
+    prog = assemble((ROOT / "sw" / "programs" / name).read_text(), defines)
     if clkdiv is not None:
         prog.clkdiv = clkdiv
     return prog
@@ -251,14 +268,14 @@ async def test_uart_tx(dut, clkdiv):
 
 
 @cocotb.test()
-@cocotb.parametrize(clkdiv=[None, 1])
-async def test_spi_controller(dut, clkdiv):
+@cocotb.parametrize(clkdiv=[None, 1], mode=[0, 1, 2, 3])
+async def test_spi_controller(dut, clkdiv, mode):
     cs_bit, mosi_bit, miso_bit, sck_bit = 0, 1, 2, 3
     start_clock(dut)
-    ls = Lockstep(dut, load("spi_controller.s", clkdiv), label="spi_controller")
+    ls = Lockstep(dut, load("spi_controller.s", clkdiv, spi_controller_mode(mode)), label=f"spi_controller mode {mode}")
     await ls.reset_and_load()
     responses = bytes(range(0xA0, 0xA6))
-    target = SpiTarget(responses)
+    target = SpiTarget(responses, mode)
     sent = [bytes([0x9F]), bytes([0x00, 0x80, 0x01]), bytes([0xFF, 0x55])]
     for data in sent:
         ls.send(bytes([len(data) - 1]) + data)
@@ -266,7 +283,8 @@ async def test_spi_controller(dut, clkdiv):
     for _ in range(400):
         await ls.tick(uio=target.miso << miso_bit)
         cs = uio_drive(ls.emu, cs_bit)
-        target.step(1 if cs is None else cs, uio_drive(ls.emu, sck_bit) or 0, uio_drive(ls.emu, mosi_bit) or 0)
+        sck = uio_drive(ls.emu, sck_bit)
+        target.step(1 if cs is None else cs, mode >> 1 if sck is None else sck, uio_drive(ls.emu, mosi_bit) or 0)
 
     assert target.transactions == sent
     assert bytes(ls.received) == responses
@@ -303,6 +321,122 @@ async def test_i2c_controller(dut, clkdiv):
     assert bytes(ls.received[6::2]) == b"\x11\xa5\x00", "the three bytes read from the device"
     assert target.events[-1] == "stop"
     assert (scl, sda) == (1, 1), "bus must end idle"
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_jtag(dut, clkdiv):
+    tms_bit, tdi_bit, tdo_bit, tck_bit = 0, 1, 2, 3
+    start_clock(dut)
+    ls = Lockstep(dut, load("jtag.s", clkdiv), label="jtag")
+    await ls.reset_and_load()
+    a, b = Tap(0x2BADC0DF, user_length=20), Tap(0x1F00D5E1, ir_length=5)
+    chain = TapChain(a, b)
+    j = Jtag()
+    j.reset()
+    ids = j.dr_scan(0, 64)
+    j.ir_scan((Tap.USER << 5) | 0b11111, 9)  # b in BYPASS, a selects USER
+    j.dr_scan((0xC0FFE << 1) | 1, 21)
+    back = j.dr_scan(0, 21)
+    ls.send(j.commands())
+
+    for _ in range(3000):
+        tdo = 1 if chain.tdo is None else chain.tdo
+        await ls.tick(uio=tdo << tdo_bit)
+        tms, tdi, tck = (uio_drive(ls.emu, bit) for bit in (tms_bit, tdi_bit, tck_bit))
+        chain.step(tck or 0, 1 if tms is None else tms, tdi or 0)
+        if len(ls.received) == j.reply_length:
+            break
+
+    values = j.decode(bytes(ls.received))
+    assert values[ids] == (0x2BADC0DF << 32) | 0x1F00D5E1
+    assert values[back] >> 1 == 0xC0FFE
+    assert a.state == b.state == "Run-Test/Idle"
+
+
+# The programs below were written with the instruction set frozen. Their bus
+# models count time in ticks of the program's own clock divider, so at
+# clkdiv=1 they see the same protocol, only faster.
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_ws2812(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("ws2812.s", clkdiv), label="ws2812")
+    await ls.reset_and_load()
+    chain = Ws2812Chain(2, tick_ns=120)
+    colours = [(0xFF, 0x00, 0x80), (0x01, 0xFE, 0x55)]
+    ls.send(bytes(c for colour in colours for c in colour))
+    for _ in range(80 * 6 + 500):  # the bits, then a 60 us reset
+        await ls.tick()
+        chain.step(ls.emu.uo_out & 1)
+    assert chain.colours == colours
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_onewire(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("onewire.s", clkdiv), label="onewire")
+    await ls.reset_and_load()
+    device = OneWireDevice(0x1B81C, family=0x02, hold_us=15)
+    bus = OneWireBus(device, tick_us=2.0)
+    ls.send(onewire.RESET + onewire.touch(0x33) + onewire.touch(0xFF) * 8)  # READ ROM
+    for _ in range(4000):
+        await ls.tick(uio=bus.level())
+        bus.step(uio_drive(ls.emu, 0) == 0)
+        if len(ls.received) == 10:
+            break
+    assert onewire.present(ls.received[0])
+    assert bytes(onewire.touched(r) for r in ls.received[2:]) == device.rom
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_ps2_host(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("ps2_host.s", clkdiv), label="ps2_host")
+    await ls.reset_and_load()
+    device = Ps2Device(tick_us=1.0, half_us=30, send=b"\x1c\xf0")
+    ls.send(b"\xed")  # a command, while the keyboard has keys to send
+    for _ in range(5000):
+        clk, data = device.lines()
+        await ls.tick(uio=clk | (data << 1))
+        device.step(uio_drive(ls.emu, 0) == 0, uio_drive(ls.emu, 1) == 0)
+        if len(ls.received) == 3:
+            break
+    assert device.received == [0xED]
+    assert sorted(ls.received) == sorted(b"\x1c\xf0\xfa")
+    assert ls.emu.flags == 0
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_swd(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("swd.s", clkdiv), label="swd")
+    await ls.reset_and_load()
+    target = SwdTarget()
+    ones = swd.drive((1 << 56) - 1, 56)
+    stream = ones + swd.drive(swd.JTAG_TO_SWD, 16) + ones + swd.drive(0, 8)
+    # Read DPIDR, write CTRL/STAT, read it back; the target always answers OK.
+    stream += swd.drive(swd.request(swd.DP, True, swd.DPIDR), 8) + swd.read(4) + swd.read(34) + swd.drive(0, 8)
+    stream += swd.drive(swd.request(swd.DP, False, swd.CTRL_STAT), 8) + swd.read(4)
+    stream += swd.read(1) + swd.drive(0x5000_0000, 33) + swd.drive(0, 8)
+    stream += swd.drive(swd.request(swd.DP, True, swd.CTRL_STAT), 8) + swd.read(4) + swd.read(34) + swd.drive(0, 8)
+    ls.send(stream)
+    for _ in range(4000):
+        await ls.tick(uio=target.swdio() << 1)
+        target.step(1 if uio_drive(ls.emu, 0) is None else uio_drive(ls.emu, 0), uio_drive(ls.emu, 1))
+        if len(ls.received) == 14 and not ls.to_send and not ls.emu.tx_fifo:
+            break
+    assert target.transfers == [
+        ("DP", "r", 0x0, target.dpidr, 1),
+        ("DP", "w", 0x4, 0x5000_0000, 1),
+        ("DP", "r", 0x4, 0xF000_0000, 1),
+    ]
+    assert swd.bits_of(bytes(ls.received[1:6]), 34) & 0xFFFF_FFFF == target.dpidr
 
 
 # --- random programs --------------------------------------------------------
@@ -408,19 +542,19 @@ async def test_uart_rx(dut, clkdiv):
 
 
 @cocotb.test()
-@cocotb.parametrize(clkdiv=[None, 3])
-async def test_spi_target(dut, clkdiv):
+@cocotb.parametrize(clkdiv=[None, 3], mode=[0, 1, 2, 3])
+async def test_spi_target(dut, clkdiv, mode):
     cs_bit, mosi_bit, miso_bit, sck_bit = 0, 1, 2, 3
     start_clock(dut)
-    ls = Lockstep(dut, load("spi_target.s", clkdiv), label="spi_target")
+    ls = Lockstep(dut, load("spi_target.s", clkdiv, spi_target_mode(mode)), label=f"spi_target mode {mode}")
     await ls.reset_and_load()
     sent = [bytes([0x9F, 0x00]), bytes([0x55])]
     replies = bytes([0xA0, 0x5A, 0xC3])
     ls.send(replies)
 
     miso_bits = []
-    for cs, sck, mosi, sample in spi_controller_steps(sent, half=12):
-        if sample:  # SCK rises on this tick: the controller reads MISO as it is now
+    for cs, sck, mosi, sample in spi_controller_steps(sent, half=12, mode=mode):
+        if sample:  # the sampling edge: the controller reads MISO as it is now
             level = uio_drive(ls.emu, miso_bit)
             miso_bits.append(1 if level is None else level)
         await ls.tick(uio=(cs << cs_bit) | (mosi << mosi_bit) | (sck << sck_bit))

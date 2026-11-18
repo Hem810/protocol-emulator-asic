@@ -1,4 +1,4 @@
-; SPI target (the device end), mode 0, MSB first.
+; SPI target (the device end), any of the four modes, MSB first.
 ;
 ; Host protocol:
 ;   write  the bytes to send, in order. A byte leaves the queue only once the
@@ -11,22 +11,39 @@
 ; MISO is released while CS is high. Start the program while CS is high.
 ; See docs/isa-notes.md for how fast the controller may clock.
 ;
+; The mode is chosen when the program is assembled, by replacing the two
+; defines below (pemu.asm -D, or the `defines` argument of assemble()):
+;
+;   mode  CPOL  CPHA  SHIFT  SAMPLE
+;   0     0     0     low    high
+;   1     0     1     high   low
+;   2     1     0     high   low
+;   3     1     1     low    high
+;
+; SHIFT is the level SCK moves to when the next bit must go onto MISO, SAMPLE
+; the level it moves to when MOSI is read. Modes 0 and 3 build the same program,
+; and so do modes 1 and 2: the target never needs to know where SCK rests.
+; With CPHA 0 the first wait finds SCK already at SHIFT, so the first bit goes
+; out as soon as CS falls.
+;
 ; The loop is at address 0 so that the code which prepares the next byte, at
 ; the end, runs straight into it without a jump.
 
 .clkdiv 1
 .order msb
+.define SHIFT  low
+.define SAMPLE high
 .define CS   uio0
 .define MOSI uio1
 .define MISO uio2
 .define SCK  uio3
 .escape CS, desel               ; any wait below gives up when CS is high
 
-low:    wait 0, SCK escape high ; falling edge, or the start of a transaction
+bit:    wait SHIFT, SCK escape high  ; shift edge, or the start of a transaction
         out MISO
-        wait 1, SCK escape high ; rising edge
+        wait SAMPLE, SCK escape high ; sample edge
         in MOSI
-        jmp xdec, low
+        jmp xdec, bit
         push                    ; a whole byte has arrived
         jmp ydec, sent
         flag 0                  ; nothing was queued for it
@@ -36,7 +53,7 @@ desel:  pin float, MISO         ; not selected: release MISO
         jmp next
 none:   set y, 0                ; nothing queued: send zeros
         mov osr, y
-        jmp low
+        jmp bit
 sent:   pull                    ; the queued byte went out in full: remove it
 next:   set x, 7
         jmp empty, none

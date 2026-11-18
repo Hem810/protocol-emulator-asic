@@ -2,7 +2,7 @@
 
 Syntax
     label:                      ; comments start with ';'
-    .define NAME value          ; value is a number or a pin name
+    .define NAME value          ; value is a number, a pin name or a level
     .clkdiv N                   ; clocks per tick
     .order lsb|msb              ; shift direction (default lsb)
     .opendrain PIN [PIN ...]    ; uio pins where writing 1 releases the pin
@@ -11,8 +11,8 @@ Syntax
 
     jmp [cond,] label           ; cond: always xz xdec yz ydec osr xney empty
     jmp pin PIN, label          ; jump if the input pin is high
-    wait 0|1, PIN
-    wait 0|1, PIN escape low|high
+    wait 0|1|low|high, PIN
+    wait 0|1|low|high, PIN escape low|high
                                 ; give up and jump to the escape address if the
                                 ; escape pin is at that level
     in PIN
@@ -30,8 +30,13 @@ Syntax
         n (0-7) extra ticks. On a wait they follow the escape.
 
     PIN is a number, a .define, or ui0-ui7 / uo0-uo7 / uio0-uio7.
+    A level (in wait, side and escape) can also be a .define.
 
-Usage: python -m pemu.asm program.s
+Defines given to the assembler replace the program's own .define of the same
+name, so one source can be built in several variants (the SPI programs use
+this for the four SPI modes). Each one must replace a .define in the source.
+
+Usage: python -m pemu.asm [-D NAME=VALUE ...] program.s
 """
 
 import re
@@ -73,6 +78,14 @@ def _num(tok: str, defines: dict) -> int:
         raise AsmError(f"expected a number, got '{tok}'") from None
 
 
+def _level(tok: str, defines: dict) -> int:
+    """A wait, side or escape level: 0, 1, low or high, or a .define of one."""
+    tok = str(defines.get(tok, tok)).lower()
+    if tok not in ("0", "1", "low", "high"):
+        raise AsmError(f"expected a level (0, 1, low or high), got '{tok}'")
+    return int(tok in ("1", "high"))
+
+
 def _lookup(tok: str, names: list[str], what: str) -> int:
     if tok not in names:
         raise AsmError(f"unknown {what} '{tok}' (expected one of: {', '.join(names)})")
@@ -85,12 +98,14 @@ def _operands(mnemonic: str, ops: list[str], count: int) -> list[str]:
     return ops
 
 
-def _directive(text: str, defines: dict, settings: dict) -> None:
+def _directive(text: str, defines: dict, settings: dict, overrides: dict) -> None:
     name, *ops = re.split(r"[,\s]+", text)
     name = name.lower()
     if name == ".define":
         key, value = _operands(name, ops, 2)
-        defines[key] = value
+        settings["defined"].add(key)
+        if key not in overrides:
+            defines[key] = value
     elif name == ".clkdiv":
         settings["clkdiv"] = _num(_operands(name, ops, 1)[0], defines)
         if not 1 <= settings["clkdiv"] <= isa.MAX_CLKDIV:
@@ -143,9 +158,7 @@ def _encode(mnemonic: str, ops: list[str], delay: int, side: int, escape: int, l
 
     if mnemonic == "wait":
         level, pin = _operands(mnemonic, ops, 2)
-        if level not in ("0", "1"):
-            raise AsmError("wait level must be 0 or 1")
-        op, arg = isa.OP_WAIT, (isa.WAIT_LEVEL if level == "1" else 0) | _pin(pin, defines, "in")
+        op, arg = isa.OP_WAIT, (isa.WAIT_LEVEL if _level(level, defines) else 0) | _pin(pin, defines, "in")
         if escape:
             arg |= isa.WAIT_ESCAPE | (isa.WAIT_ESCAPE_HIGH if escape == 2 else 0)
     elif mnemonic == "in":
@@ -178,11 +191,21 @@ def _encode(mnemonic: str, ops: list[str], delay: int, side: int, escape: int, l
     return Instr(op, arg, delay=delay, side=side)
 
 
-def assemble(source: str) -> Program:
-    defines: dict[str, str] = {}
+def assemble(source: str, defines: dict | None = None) -> Program:
+    """Assemble a program. `defines` replace the program's .defines of the same name."""
+    overrides = {key: str(value) for key, value in (defines or {}).items()}
+    defines = dict(overrides)
     labels: dict[str, int] = {}
     lines: list[tuple] = []  # line number, mnemonic, operands, delay, side, escape
-    settings = {"clkdiv": 1, "msb_first": False, "opendrain": 0, "side_pin": None, "escape_pin": None, "escape_label": None}
+    settings = {
+        "clkdiv": 1,
+        "msb_first": False,
+        "opendrain": 0,
+        "side_pin": None,
+        "escape_pin": None,
+        "escape_label": None,
+        "defined": set(),  # names the source .defines
+    }
 
     for lineno, raw in enumerate(source.splitlines(), 1):
         text = raw.split(";", 1)[0].strip()
@@ -195,7 +218,7 @@ def assemble(source: str) -> Program:
             if not text:
                 continue
             if text.startswith("."):
-                _directive(text, defines, settings)
+                _directive(text, defines, settings, overrides)
                 continue
 
             delay = side = escape = 0
@@ -205,10 +228,10 @@ def assemble(source: str) -> Program:
                     raise AsmError(f"delay {delay} out of range 0-{isa.MAX_DELAY}")
                 text = text[: m.start()].strip()
             if m := re.search(r"\bside\s+(\w+)$", text):
-                side = 1 + _lookup(m.group(1).lower(), isa.LEVELS, "side level")
+                side = 1 + _level(m.group(1), defines)
                 text = text[: m.start()].strip()
             if m := re.search(r"\bescape\s+(\w+)$", text):
-                escape = 1 + _lookup(m.group(1).lower(), isa.LEVELS, "escape level")
+                escape = 1 + _level(m.group(1), defines)
                 text = text[: m.start()].strip()
 
             mnemonic, *ops = re.split(r"[,\s]+", text)
@@ -218,6 +241,10 @@ def assemble(source: str) -> Program:
             lines.append((lineno, mnemonic, ops, delay, side, escape))
         except AsmError as e:
             raise AsmError(f"line {lineno}: {e}") from None
+
+    unknown = sorted(set(overrides) - settings["defined"])
+    if unknown:
+        raise AsmError(f"the program has no .define for {', '.join(unknown)}")
 
     size = len(lines)
     if size > isa.PROG_SIZE:
@@ -253,14 +280,19 @@ def assemble(source: str) -> Program:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
+    args, defines = argv[1:], {}
+    while len(args) > 1 and args[0] == "-D" and "=" in args[1]:
+        key, value = args[1].split("=", 1)
+        defines[key] = value
+        args = args[2:]
+    if len(args) != 1:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
-    with open(argv[1]) as f:
+    with open(args[0]) as f:
         try:
-            prog = assemble(f.read())
+            prog = assemble(f.read(), defines)
         except AsmError as e:
-            print(f"{argv[1]}: {e}", file=sys.stderr)
+            print(f"{args[0]}: {e}", file=sys.stderr)
             return 1
     print(
         f"; clkdiv={prog.clkdiv} order={'msb' if prog.msb_first else 'lsb'}"

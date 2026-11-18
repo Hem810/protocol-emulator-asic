@@ -8,7 +8,9 @@ written, so the gaps show, and then fixes what was found:
   controller were written for it.
 - **v1** answered what those three found. A UART receiver, an SPI target and an I2C target
   were then written for v1.
-- **v2** (`sw/pemu/isa.py`) answers what those found.
+- **v2** (`sw/pemu/isa.py`) answers what those found. It is now frozen, and new protocols are
+  written against it unchanged, to show what it can do without new hardware (see "v2, frozen"
+  below).
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -181,6 +183,181 @@ byte of every transaction, reads which in `FLAGS`, and clears them there.
   settings and program are still loaded in one transaction.
 - The rough Yosys estimate for the chip went from about 3,100 cells to about 4,900. Most of
   that is the second 32 instructions of memory.
+
+## v2, frozen: protocols it was not designed for
+
+The competition's main question is whether the chip can run protocols it was not designed for.
+So v2 is held fixed and each new protocol is written against it as it is, recording what it
+needed.
+
+| Protocol | Program | Instructions | Instruction-set changes |
+| --- | --- | --- | --- |
+| SPI modes 1-3, controller and target | the mode 0 programs, built differently | 13 and 20, as before | none |
+| JTAG controller (probe end) | `jtag.s` | 21 | none |
+| WS2812 LED driver | `ws2812.s` | 9 | none |
+| 1-Wire controller | `onewire.s` | 29 | none |
+| PS/2 host, both ways | `ps2_host.s` | 63 | none |
+| SWD controller (probe end) | `swd.s` | 23 | none |
+
+### SPI modes 1 to 3
+
+Only the clock levels differ between modes. In the controller they are the side-set levels:
+where SCK rests, and which level it moves to as MOSI changes and as MISO is read. In the target
+they are the two wait levels. The instructions, the tick counts and the speeds stay as they
+were; the target's fastest clock (6 ticks per SCK phase) measures the same in all four modes.
+
+*What it needed:* the assembler, not the chip. A `.define` can now name a level, and the host
+can replace the program's `.define`s when it assembles it (`assemble(source, defines)`, or
+`python -m pemu.asm -D NAME=VALUE`). One source builds all four modes, and the table at the top
+of each program says which values give which mode.
+
+*What it costs:* the mode is fixed when the program is loaded. The RP2040's PIO gets CPOL from
+GPIO output inversion, which this chip does not have, and no register is free to carry a mode
+at run time: the bit loops use X, Y, the ISR and the OSR. Changing mode means loading the
+program again: 35 bytes over the host interface for the controller, 49 for the target.
+
+*What testing it found:*
+
+- A test that runs each controller build against a device in every other mode found a gap in
+  the SPI device model. It read MOSI on the same tick as the sampling edge, so a controller
+  that changed MOSI on that edge passed against it. The model now needs MOSI steady for a tick
+  first, and all 12 wrong pairings are caught.
+- A target that polls always reads MOSI a tick or more after an edge. Because of that, the build
+  for CPHA 0 also works with a CPHA 1 controller that has the same CPOL, at every speed the
+  target supports: it reads MOSI just after the controller has changed it, and changes MISO
+  just after the controller has read it. The per-mode build is still the one to use, since it
+  follows the standard rather than relying on how late the target reacts. A CPHA 0 controller
+  does need the matching build, because the first bit must be on MISO before the first edge,
+  and the tests check that.
+
+### JTAG
+
+A probe drives TCK, TMS and TDI and reads TDO; the TAP samples on the rising edge of TCK and
+changes TDO on the falling edge. Almost all the work is long shifts with TMS low, plus a few
+cycles with TMS chosen bit by bit to move the TAP between states. The program has two commands
+for those (`sw/programs/jtag.s`):
+
+- **bytes:** up to 128 bytes shifted with TMS left low, 4 ticks a bit (12.5 MHz TCK at one
+  clock per tick). It is the SPI controller's bit loop with the bit order reversed.
+- **cycles:** one byte holds up to three (TMS, TDI) pairs and an end marker; each pair is one
+  TCK cycle, 6 ticks long. This covers state changes and the last bit of every scan, which
+  needs TMS high.
+
+`sw/pemu/jtag.py` turns IR and DR scans into these commands and the replies back into values,
+so a test reads like `j.ir_scan(USER, 4); old = j.dr_scan(value, 40)`.
+
+*What made it fit:*
+
+- JTAG shifts LSB first, which `.order lsb` already gives.
+- `jmp osr` reads the command's type bit straight from the host byte, as the I2C controller
+  reads its START and STOP flags.
+- The end marker is found by comparing the OSR with 1 (`jmp xney`, with Y = 1). That
+  comparison was added in v2 for the I2C target's address check.
+
+*What it costs:* a cycles command moves the TAP only three cycles per host byte, and always
+sends a reply byte, even when no TDO bit in it is wanted. A long scan goes out as bytes, so
+this matters only for state changes. Through 4-byte FIFOs and the host SPI link, the host, not
+the engine, sets the pace.
+
+*What testing it found:* a mutant that deleted `pin low, TMS` at the start of a bytes command
+survived. The instruction did nothing: entering Shift-DR or Shift-IR takes a cycle with TMS low,
+so TMS is already low. It was removed.
+
+*Not done:* the TAP end (a JTAG target), TRST, adaptive clocking (RTCK), and a driver for
+OpenOCD.
+
+### WS2812
+
+One data line; each bit is a pulse whose width is the bit. A bit is 10 ticks: high for 3, then
+the bit itself for 4, then low for 3. So a 0 is 3 high and 7 low, and a 1 is 7 high and 3 low.
+At 120 ns a tick (.clkdiv 6 at 50 MHz) that is 360 and 840 ns high in a 1.2 us bit, inside the
+datasheet's 150 ns tolerance. At 60 MHz with .clkdiv 7 it still is.
+
+*What made it fit:* every bit must be exactly 10 ticks, the last bit of a byte included, but
+fetching the next byte (`pull`, `set x`) takes two ticks and a jump back takes a third. The
+eighth bit is written out after the loop and is the last instruction of the program, so the pc
+wraps to `pull` at address 0 with no jump. The `pull` and `set` there are the eighth bit's
+low time.
+
+*What it costs:* the host must keep the FIFO from running dry within a frame. A byte lasts
+9.6 us, so the 4-byte FIFO covers 38 us; a longer gap is a reset and the LEDs show a partial
+frame.
+
+### 1-Wire
+
+The bus master: one open-drain line, time slots of about 60 us, a 480 us reset. With 2 us ticks
+a slot is a chain of instructions with delays: low for 6 us, the bit until 62 us, read at
+14 us. The reset and its 480 us recovery are count-down loops. There is no no-op instruction,
+so a pause is `mov y, y` with a delay.
+
+*Host protocol:* a reset command, and a touch command that writes 1 to 8 bits and reads the bus
+in each slot (writing a 1 and reading are the same slot). Bit-sized touches let the host run
+the ROM search: read a bit and its complement from every device at once, then write the
+direction to follow. `sw/pemu/onewire.py` does the search, the byte reads and writes, and the
+CRC. The search found five devices whose ROMs differ in the lowest and highest bits.
+
+*What it costs:* a ROM search is two host round trips per ROM bit, 128 per device. The bus is
+slow (68 us a bit), so the host link is not what limits it. There is no strong pull-up for
+devices powered from the bus, and no overdrive speed.
+
+### PS/2
+
+The host end: it reads a keyboard or mouse and sends it commands. The device drives the clock
+both ways, and the host can hold the clock low to inhibit it or to ask to send.
+
+*What made it fit:*
+
+- **Parity without XOR.** Y counts the 1 bits down from 1, and bit 0 of Y is then the odd
+  parity bit. Sending, `mov osr, y` and `out` put it on the line. Receiving, the received
+  parity bit is counted too, and so is the start bit, which must be 0. The frame is good if
+  bit 0 of Y ends up 0, which `jmp osr` tests. The start bit is shifted into the ISR along with
+  the data and falls off the end, because the loop runs 9 times.
+- **Flow control.** After a frame the program holds the clock low while `push` waits for room
+  in the FIFO, which tells the device to keep its next byte. A slow host loses nothing.
+- **Both directions in one program.** When idle it checks for a byte to send (`jmp empty`),
+  then for a start bit.
+
+*What testing it found:* giving the device model's lines a rise time (a pull-up charging the
+cable; 5 us by default) found a bug in the program. Sending, it wrote each bit with `out` and
+read the line back to count the 1s, but a line it has just released still reads low until it
+rises, so the parity was wrong. It now branches on the bit in the OSR and sets the line from
+that. For the same reason the program waits for the clock to read high after releasing it.
+None of the other bus models has a rise time yet.
+
+*What it costs:* 63 of the 64 instructions. The receive and send loops are nearly the same,
+but there is no call and return to share them.
+
+### SWD
+
+The probe end of ARM's Serial Wire Debug: SWCLK, and SWDIO in both directions. The program has
+two commands, drive n bits and read n bits, each with a 7-bit count, so that requests (8 bits),
+turnarounds (1), acknowledges (3) and data with parity (33) are all made of them.
+`sw/pemu/swd.py` builds transfers from them: the request and acknowledge first, and the data
+phase only once the target has answered OK, retrying on WAIT. It also does the JTAG-to-SWD
+switch, the line reset, and reads and writes through a MEM-AP. The tests read DPIDR, power up
+the debug domain, write and read memory, follow posted AP reads and address auto-increment,
+retry on WAIT, and report FAULT and a parity error.
+
+*What it costs:* two host round trips per transfer, and parity is worked out by the host, not
+the chip.
+
+### What this says about v2
+
+Eight protocols, or protocol variants, ran with no change to the chip. The features doing the
+work are the general ones: side-set for clocks, open-drain pins, `jmp osr` for control bits
+from the host and for testing a computed bit, waits that give up, and `jmp xney`.
+
+The pressure points, in the order they bit:
+
+1. **Program memory.** The PS/2 host takes 63 of 64 instructions. With a call and return, or
+   more memory, it would not be close.
+2. **Registers.** Every bit loop uses all four, so a run-time SPI mode or a second count has
+   nowhere to live. Long waits are chains of delays rather than loops for the same reason.
+3. **Small things that cost instructions:** no no-op (`mov y, y` stands in), no XOR (parity by
+   counting), delays of at most 7 ticks, and side-set levels fixed in the instruction (so SPI
+   CPOL is a build option).
+
+None stopped a protocol. All of them point at where the spare area should go.
 
 ## Still open
 
