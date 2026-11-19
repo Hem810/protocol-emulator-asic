@@ -112,7 +112,8 @@ without touching `BLOCKS`.
    `0x81` followed by one zero byte for each byte wanted. For engine n, add `n << 5` to these
    command bytes.
 
-With `sw/programs/uart_tx.s` loaded, every byte written to the FIFO comes out of `uo[4]` at
+On the demo board, `sw/board/pemu_board.py` does all of this from MicroPython (see the README
+beside it). With `sw/programs/uart_tx.s` loaded, every byte written to the FIFO comes out of `uo[4]` at
 115200 baud, 8N1. With `sw/programs/uart_rx.s` on another engine and `uo[4]` wired to `ui[3]`,
 the same bytes can be read back from that engine's FIFO.
 

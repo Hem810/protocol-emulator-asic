@@ -274,8 +274,15 @@ the RTL does. The worst is 25% over the 0.3 pF limit. The flow sizes buffers for
 capacitance once, before routing, from estimated wire lengths, and the step that does it again
 with the routed wires (`RUN_POST_GRT_DESIGN_REPAIR` in LibreLane) is off in the Tiny Tapeout
 configuration. Timing is computed with the real loads and passes, and so do the gate-level
-tests. `src/config.json` now turns that step on; the next run of the flow shows whether it
-clears them.
+tests. `src/config.json` turned that step on for the next run (commit `c52ac3b`, which also
+added the USB host). It ran, inserted about 1,570 buffers for fanout and re-routed, but the
+same 14 buffers were over the limit afterwards, by the same amounts, and the final netlist had
+only 9 more cells: the overloads only show with the detailed-route wire lengths, after that
+step. The build took 144 minutes instead of 105. Everything else held: precheck passed, no
+setup or hold violations (4.7 ns of setup slack at the slow corner), 3 slew warnings, no
+antenna violations, 41,982 cells at 59.4%, and all 29 end-to-end tests passed on the
+gate-level netlist, the USB host among them (10 minutes of the gate-level run). The setting
+has been taken out again, so the configuration is the Tiny Tapeout default.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.
@@ -305,5 +312,6 @@ Locally:
   engine; `host.Layout` is what keeps programs apart. The chip model raises an error if an
   engine runs from a block it does not own, so the tests would notice, but a host that keeps its
   own books could get it wrong.
-- There is no driver for the demo board's RP2350 yet. `sw/pemu/host.py` builds the SPI bytes;
-  sending them from MicroPython is not written.
+- The demo board driver (`sw/board/pemu_board.py`) has only run on a PC: against the chip
+  model, and its SPI bits against a fake board. Its fast SPI path, which writes the RP2350's
+  GPIO registers, has not run at all, and the USB host will likely need a faster, PIO-based SPI.

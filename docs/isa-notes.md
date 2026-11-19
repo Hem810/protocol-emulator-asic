@@ -506,8 +506,9 @@ it, and would also give 1-Wire its CRC8.
   roughly halve the storage, if more room is needed.
 - 14 capacitance warnings are left, on long wires that carry the program-write registers and
   the bus write data across the die (`docs/verification.md`). The flow's post-routing repair
-  step, off in the Tiny Tapeout configuration, is the likely fix, not the RTL; it is now on,
-  and not yet through the flow.
+  step, off in the Tiny Tapeout configuration, was tried and did not clear them: they only
+  show after detailed routing, so it was taken out again. They stay as warnings, about 25%
+  over the limit at worst.
 - Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
   did not.
 - Opcode 7 and most of the `misc` sub-opcodes are free. Candidates, both from USB: a CRC step,

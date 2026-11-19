@@ -23,11 +23,6 @@
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
 
-  "//": "Repair slew and capacitance again after global routing, with the routed wire lengths.",
-  "//": "Without it, long wires across the die (the bus write data to every engine) were left",
-  "//": "with max-capacitance warnings. See docs/verification.md.",
-  "RUN_POST_GRT_DESIGN_REPAIR": 1,
-
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,
   "LINTER_INCLUDE_PDK_MODELS": 1,

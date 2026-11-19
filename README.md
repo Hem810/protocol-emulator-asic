@@ -45,8 +45,9 @@ Tiny Tapeout at 8x4 tiles. Built on the
 | `test/` | End-to-end tests of the chip through its pins; they also run on the gate-level netlist |
 | `test/engine/` | Lockstep tests: the RTL cluster against the chip model |
 | `test/mutation.py` | Mutation check for the RTL and the firmware |
-| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
+| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
 | `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s` |
+| `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
 | `docs/info.md` | Datasheet page used by Tiny Tapeout: pins, host interface, how to test |
 | `docs/verification.md` | How the design is verified, and what is not covered yet |
