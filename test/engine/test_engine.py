@@ -36,12 +36,14 @@ from bus_models import (  # noqa: E402
     SwdTarget,
     Tap,
     TapChain,
+    USB_DEVICE_DESCRIPTOR,
+    UsbDevice,
     Ws2812Chain,
     spi_controller_steps,
     uart_line,
     uio_drive,
 )
-from pemu import host, isa, onewire, swd  # noqa: E402
+from pemu import host, isa, onewire, swd, usb  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -539,6 +541,41 @@ async def test_swd(dut, clkdiv):
         ("DP", "r", 0x4, 0xF000_0000, 1),
     ]
     assert swd.bits_of(bytes(ls.received[1:6]), 34) & 0xFFFF_FFFF == target.dpidr
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_usb_host(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("usb_host.s", clkdiv), label="usb_host")
+    await ls.reset_and_load()
+    device = UsbDevice(tick_ns=1000 / 24, rate=0.99, jitter_ns=40, reports=[b"\x00\x00\x04\x00\x00\x00\x00\x00"])
+
+    async def tick(clear_flags: int = 0) -> None:
+        dp, dm = device.lines()
+        await ls.tick(uio=dp | (dm << 1), clear_flags=clear_flags)
+        device.step(uio_drive(ls.emu, 0), uio_drive(ls.emu, 1))
+
+    async def exchange(commands: bytes) -> tuple[bytes, int]:
+        start = len(ls.received)
+        ls.send(commands)
+        for _ in range(100_000):
+            await tick()
+            if not ls.to_send and not ls.emu.tx_fifo and ls.emu.pc == ls.prog.origin and not ls.emu.delay:
+                break
+        for _ in range(64):  # four bit times
+            await tick()
+        flags = ls.emu.flags
+        await tick(clear_flags=flags)
+        return bytes(ls.received[start:]), flags
+
+    host_ = usb.UsbHost()
+    await usb.drive_async(host_.bus_reset(), exchange)
+    assert await usb.drive_async(host_.get_descriptor(0, usb.DESC_DEVICE, 18), exchange) == USB_DEVICE_DESCRIPTOR
+    await usb.drive_async(host_.set_address(0, 3), exchange)
+    assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) == b"\x00\x00\x04\x00\x00\x00\x00\x00"
+    assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) is None  # NAK
+    assert device.address == 3 and device.missed_handshakes == 0
 
 
 # --- random programs --------------------------------------------------------

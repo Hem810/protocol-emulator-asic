@@ -395,9 +395,9 @@ as a single port on 256 instructions. Any engine can still have any number of wh
 engines of up to 64 instructions, one of 256, or anything between.
 
 The price is that two engines cannot run the same copy of a program, and that a program takes
-whole blocks. Neither has mattered: the largest program is 63 instructions, all eleven programs
-together are 275, and running one program twice only needs a second copy (one test runs the UART
-transmitter on two engines at two speeds).
+whole blocks. Neither has mattered: the largest program is the USB host at 145 instructions
+(five blocks), all twelve programs together are 420, and running one program twice only needs a
+second copy (one test runs the UART transmitter on two engines at two speeds).
 
 Time-sharing one read port between the engines would have been cheaper again, but then each
 engine could run at most every fourth clock, and the SPI target runs at one clock per tick.
@@ -439,8 +439,8 @@ target in all four modes. The firmware checks itself on real silicon with no oth
 None of them needed an instruction-set change. What v3 does not have, because no program has
 needed it yet: a way for one engine to hand bytes to another without the host (FIFO chaining,
 for a bridge such as UART to SPI), and a way to wait for another engine other than through a
-pin. Low-speed USB, which needs a receiver and a transmitter sharing two lines, is the next
-test of that.
+pin. Low-speed USB was to be the test of that, with a receiver and a transmitter sharing two
+lines; it turned out not to need either (below).
 
 ### What v3 costs
 
@@ -453,17 +453,66 @@ instruction it gets is chosen by the block of its pc. It passed the precheck, me
 50 MHz with 2.1 ns to spare at the slow corner, and passed all 28 end-to-end tests on the
 gate-level netlist. The write path's fanout left a few slew, capacitance and antenna warnings
 (`docs/verification.md`). Since then each block holds its own copy of a write for a clock, so
-a write bit drives 32 words instead of 256 (below, under the RTL).
+a write bit drives 32 words instead of 256 (below, under the RTL). In the flow that cleared
+the antenna violation and most of the slew warnings, and brought v3 to 59.4% (41,973 cells),
+with 5.1 ns of setup slack at the slow corner.
+
+## v3: low-speed USB
+
+`usb_host.s` is a low-speed USB host (1.5 Mbit/s). With the host side in `sw/pemu/usb.py` it
+resets a device, enumerates it (descriptors, SET_ADDRESS, SET_CONFIGURATION) and reads
+reports from an interrupt endpoint, against a device model that checks the bus timing
+(`docs/verification.md`). It needed no instruction-set change. It runs at 48 MHz, 16 ticks a
+bit, and takes 145 instructions: five of the eight blocks.
+
+*How the work is split.* A device that sends a data packet waits at most 7.5 bit times (5 us)
+for the handshake, less than one round trip over SPI. So the chip does the bit level and the
+handshake: the SYNC, NRZI, bit stuffing and the EOP both ways, clock recovery, the timeout,
+and the ACK. The host builds the packets, works out and checks the CRCs, and runs the
+transfers. The firmware answers with the handshake the host queued only if the reply was a data
+packet, which it tells from the length: a handshake is two bytes with the SYNC. A byte in the
+OSR marks that, and needs no register of its own.
+
+*One engine.* USB never sends and receives at once, so one engine does both, and the engine to
+engine features v3 left out were not needed after all.
+
+*Clock recovery in software.* Receiving, the program is in one of two copies of its loop,
+for the line at J and at K. Each watches the other line for a change in a window of nine
+ticks around each expected bit boundary, a `jmp pin` a tick. A change is a 0 and restarts the
+bit timing from the tick that saw it; no change is a 1. Every path between windows is padded
+to the tick. In the tests it copes with a device clock 1.5% off either way and each transition
+moved by up to 80 ns, so up to 160 ns from one to the next: more than the 95 ns a low-speed
+device may be off by, and more than the 152 ns a host must accept from a device behind a hub.
+The device model's jitter sweep found a real bug on the way: after a decoding error the program
+went back to its command loop while the device was still sending, and the host's next packet
+collided with it. It now waits for the EOP.
+
+*What it cost.* 145 instructions, about half of them the receiver: 18 polls, the loop twice
+(once for J, once for K), and padding. This is the first program whose size, not its speed or
+its registers, is what the instruction set makes it pay. Two things would cut it a lot, for USB
+and for any other protocol that carries its own clock (Manchester, DALI, CAN): a wait that gives
+up after a number of ticks, and a jump on a change of a pin since the last tick, which would
+make one copy of the loop serve both line states.
+
+*What it could not do.* The chip acknowledges a data packet without checking its CRC, because
+it cannot work one out: there is no XOR. The host checks the CRC afterwards, but by then the
+device has its ACK, so a packet damaged on the wire is lost rather than sent again. A test
+shows that. A CRC step (a bit into a CRC register, with the polynomial as a setting) would fix
+it, and would also give 1-Wire its CRC8.
 
 ## Still open
 
 - About 40% of the 8x4 area is left. Latches instead of flip-flops for program memory would
   roughly halve the storage, if more room is needed.
-- Whether the held program writes clear the slew, capacitance and antenna warnings, and what
-  the extra multiplexer on the fetch path costs in timing; that needs another run of the flow.
-- Engine to engine: FIFO chaining and waiting on another engine, if a program needs them.
-- Opcode 7 and most of the `misc` sub-opcodes are free. Candidates: CRC and clock-recovery
-  helpers for USB and Ethernet.
+- 14 capacitance warnings are left, on long wires that carry the program-write registers and
+  the bus write data across the die (`docs/verification.md`). The flow's post-routing repair
+  step, off in the Tiny Tapeout configuration, is the likely fix, not the RTL; it is now on,
+  and not yet through the flow.
+- Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
+  did not.
+- Opcode 7 and most of the `misc` sub-opcodes are free. Candidates, both from USB: a CRC step,
+  so the chip can check a packet before acknowledging it, and help with clock recovery (a
+  timed wait, or a jump on a pin change), which is most of the USB host's 145 instructions.
 
 ## Settled while writing the RTL
 

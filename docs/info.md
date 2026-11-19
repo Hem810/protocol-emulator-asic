@@ -31,7 +31,7 @@ target on another share SCL and SDA, with only pull-ups outside.
 The repository has the assembler, a tick-accurate emulator, a model of the whole chip and
 tested firmware (`sw/`): a UART transmitter and receiver, an SPI controller and target in all
 four modes, an I2C controller and target, a JTAG controller, a WS2812 LED driver, a 1-Wire
-controller, a PS/2 host and an SWD debug probe. The RTL is checked against the chip model clock
+controller, a PS/2 host, an SWD debug probe and a low-speed USB host. The RTL is checked against the chip model clock
 by clock (`docs/verification.md`).
 
 ### Pins
@@ -130,6 +130,9 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
 - PS/2: CLK on `uio[0]` and DATA on `uio[1]`. The device runs at 5 V with open-drain lines, so
   fit a level shifter with the pull-ups on the device side.
 - SWD: SWCLK on `uio[0]`, SWDIO on `uio[1]`, for a target at 3.3 V.
+- Low-speed USB: D+ on `uio[0]` and D- on `uio[1]`, each through a 27 ohm resistor, with 15k
+  pull-downs on both; the device brings its own pull-up. Run the chip at 48 MHz. USB pads are
+  3.3 V; a USB socket's 5 V only powers the device.
 
 Programs keep to the pins named in their source; a define moves them (for example
 `-D TX=uo5`), so several programs can share the Pmods.

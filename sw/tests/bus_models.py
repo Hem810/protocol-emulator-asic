@@ -918,3 +918,363 @@ class SwdTarget:
         if reg == 0xFC:
             return self.IDR_VALUE
         return 0
+
+
+# --- low-speed USB ---------------------------------------------------------
+
+USB_LS_BIT_NS = 1e9 / 1.5e6  # 666.7 ns
+_J, _K, _SE0, _SE1 = "J", "K", "SE0", "SE1"
+_USB_STATES = {(0, 1): _J, (1, 0): _K, (0, 0): _SE0, (1, 1): _SE1}
+_USB_PIDS = {0x1: "OUT", 0x9: "IN", 0x5: "SOF", 0xD: "SETUP", 0x3: "DATA0", 0xB: "DATA1",
+             0x2: "ACK", 0xA: "NAK", 0xE: "STALL"}
+USB_DEVICE_DESCRIPTOR = bytes([18, 1, 0x10, 0x01, 0, 0, 0, 8, 0x34, 0x12, 0x78, 0x56, 0x00, 0x01, 1, 2, 0, 1])
+USB_CONFIG_DESCRIPTOR = bytes([9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
+                               9, 4, 0, 0, 1, 3, 1, 1, 0,
+                               9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0,
+                               7, 5, 0x81, 3, 8, 0, 10])
+
+
+def usb_crc5(bits: list[int]) -> list[int]:
+    """CRC5 of token bits in the order they are sent; the five CRC bits in the order they are sent."""
+    reg = 0b11111
+    for bit in bits:
+        feedback = (reg >> 4) ^ bit
+        reg = (reg << 1) & 0b11111
+        if feedback:
+            reg ^= 0b00101  # x^5 + x^2 + 1
+    reg ^= 0b11111
+    return [(reg >> (4 - i)) & 1 for i in range(5)]
+
+
+def usb_crc16(bits: list[int]) -> list[int]:
+    """CRC16 of data bits in the order they are sent; the sixteen CRC bits in the order they are sent."""
+    reg = 0xFFFF
+    for bit in bits:
+        feedback = (reg >> 15) ^ bit
+        reg = (reg << 1) & 0xFFFF
+        if feedback:
+            reg ^= 0x8005  # x^16 + x^15 + x^2 + 1
+    reg ^= 0xFFFF
+    return [(reg >> (15 - i)) & 1 for i in range(16)]
+
+
+def _lsb_bits(data: bytes) -> list[int]:
+    return [(byte >> i) & 1 for byte in data for i in range(8)]
+
+
+def _bits_to_bytes(bits: list[int]) -> bytes:
+    return bytes(sum(bit << i for i, bit in enumerate(bits[n:n + 8])) for n in range(0, len(bits), 8))
+
+
+class UsbDevice:
+    """A low-speed USB device: control endpoint 0 and an interrupt IN endpoint 1.
+
+    Each tick: read `lines()` (D+ and D- as they are now), then `step()` with
+    what the host drives on each for the coming tick (None while it lets go).
+    The device's 1.5k pull-up on D- and the host's pull-downs make an idle bus
+    J: D- high, D+ low. Times are in ns; `bit_ns` is the nominal bit time.
+
+    Receiving, the device times the host's transitions with its own clock: each
+    interval between transitions must be within 0.04 bit of a whole number of
+    bits (the 25 ns the standard allows a host), and the last, up to the EOP,
+    within 0.15 bit. A transition counts from the moment the first line moves; an SE0 or
+    SE1 shorter than 0.3 bit is part of a transition, a longer SE0 is an EOP
+    (or, longer than 2.5 us, a bus reset). It checks the SYNC, bit stuffing,
+    the PID, the CRCs, that a packet ends on a byte boundary, the host's EOP
+    (an SE0 of 1.8 to 2.3 bits), and the gaps the host leaves: at least 2 bits
+    before any packet, at most 7.5 bits before the handshake for a data packet
+    the device sent, at most 16 bits between a token and its data. It raises
+    AssertionError when the host breaks a rule, and fails the test.
+
+    Sending, it starts `response_bits` after the host's EOP, at `rate` times the
+    nominal bit rate, and moves each transition by up to `jitter_ns` either way.
+    The host must not drive while it does. After a data packet it waits 18 bits
+    for an ACK; without one it sends the same data again on the next IN, and
+    counts it in `missed_handshakes`.
+
+    Endpoint 0 answers GET_DESCRIPTOR (device and configuration), SET_ADDRESS
+    and SET_CONFIGURATION, NAKing the first `naks` INs of each data stage.
+    Faults: the next `unstuffed` data packets go out without bit stuffing, and
+    the next `bad_crc` with a wrong CRC.
+    Endpoint 1 sends the reports queued in `reports`, and NAKs when there are
+    none. `log` lists every packet on the bus.
+    """
+
+    def __init__(self, tick_ns: float, bit_ns: float = USB_LS_BIT_NS, rate: float = 1.0, jitter_ns: float = 0.0,
+                 response_bits: float = 4.0, naks: int = 0, reports=(), seed: int = 0,
+                 unstuffed: int = 0, bad_crc: int = 0):
+        self.tick_ns, self.bit_ns = tick_ns, bit_ns
+        self.rate, self.jitter_ns, self.response_bits = rate, jitter_ns, response_bits
+        self.naks = naks
+        self.unstuffed, self.bad_crc = unstuffed, bad_crc
+        self.reports = list(reports)
+        self.descriptors = {1: USB_DEVICE_DESCRIPTOR, 2: USB_CONFIG_DESCRIPTOR}
+        self.address = 0
+        self.configuration = 0
+        self.resets = 0
+        self.missed_handshakes = 0
+        self.log: list[str] = []
+        self.handshake_gaps: list[float] = []  # bits from the device's EOP to the host's handshake
+        self.packet_gaps: list[float] = []  # bits between the host's packets
+        self.now, self._ticks = 0.0, 0
+        self._rng = __import__("random").Random(seed)
+        self._host = (None, None)
+        self._state = _J  # the bus state, as the device's receiver has settled on it
+        self._moved_at = None  # when the bus first left that state
+        self._edges: list[float] = []  # transitions of the host's packet being received
+        self._se0_at = None
+        self._last_eop = -1e18  # end of the last EOP on the bus (SE0 to J)
+        self._last_sender = None  # "host" or "device"
+        self._last_host_pid = None
+        self._expect = None  # (what, deadline) the device waits for from the host
+        self._token = None  # (pid, addr, endp) of the token being served
+        self._tx: list[tuple[float, tuple | None]] = []  # the device's drive schedule
+        self._drive = None  # what the device drives now: (D+, D-) or None
+        self._after_tx = None  # what to wait for once the device has sent its packet
+        self._ctl = None  # the control transfer under way
+        self._stage_naks = 0
+        self._toggle1 = 0x3  # DATA0, for endpoint 1
+
+    # --- the bus ---------------------------------------------------------
+
+    def _bits(self, t: float) -> float:
+        return t / self.bit_ns
+
+    def _device_drive(self) -> tuple | None:
+        while self._tx and self._tx[0][0] <= self.now + 1e-6:
+            self._drive = self._tx.pop(0)[1]
+            if self._drive is None and self._after_tx:
+                what, eop_end = self._after_tx
+                self._last_eop, self._last_sender = eop_end, "device"
+                self._expect = (what, eop_end + 18 * self.bit_ns) if what else None
+                self._after_tx = None
+        return self._drive
+
+    def _levels(self, host) -> tuple[int, int]:
+        dev = self._device_drive()
+        dp = host[0] if host[0] is not None else (dev[0] if dev else 0)
+        dm = host[1] if host[1] is not None else (dev[1] if dev else 1)
+        return dp, dm
+
+    def lines(self) -> tuple[int, int]:
+        return self._levels(self._host)
+
+    def step(self, dp: int | None, dm: int | None) -> None:
+        self._host = (dp, dm)
+        if self._device_drive() is not None:
+            assert dp is None and dm is None, f"{self.now:.0f} ns: the host drives the bus while the device is sending"
+        elif not self._tx:  # (while an answer waits to start, the host must stay quiet too)
+            self._receive(*self._levels(self._host))
+        self._ticks += 1
+        self.now = self._ticks * self.tick_ns
+        if self._expect and self.now > self._expect[1] and not self._edges:
+            if self._expect[0] == "handshake":
+                self.missed_handshakes += 1
+                self.log.append("no handshake")
+            self._expect = None
+
+    # --- receiving -------------------------------------------------------
+
+    def _receive(self, dp: int, dm: int) -> None:
+        raw = _USB_STATES[(dp, dm)]
+        if raw == self._state:
+            self._moved_at = None
+            return
+        if self._moved_at is None:
+            self._moved_at = self.now
+        if raw in (_J, _K):
+            if self._state == _SE0:
+                self._end_of_se0(self._moved_at)
+            elif raw != self._state:
+                if not self._edges:
+                    assert raw == _K, f"{self.now:.0f} ns: a packet must start with K"
+                self._edges.append(self._moved_at)
+            self._state, self._moved_at = raw, None
+        elif raw == _SE0 and self.now - self._moved_at >= 0.3 * self.bit_ns:
+            self._se0_at, self._state, self._moved_at = self._moved_at, _SE0, None
+        elif raw == _SE1:
+            assert self.now - self._moved_at < 0.3 * self.bit_ns, f"{self.now:.0f} ns: SE1 on the bus"
+
+    def _end_of_se0(self, end: float) -> None:
+        width = end - self._se0_at
+        if not self._edges:  # an SE0 on its own: a keep-alive or a bus reset
+            if self._bits(width) > 3.75:  # 2.5 us
+                self.resets += 1
+                self.address, self.configuration, self._ctl, self._expect = 0, 0, None, None
+                self.log.append("reset")
+            else:
+                assert 1.8 <= self._bits(width) <= 2.3, f"{self.now:.0f} ns: a keep-alive SE0 of {self._bits(width):.2f} bits"
+                self.log.append("keep-alive")
+            self._last_eop, self._last_sender = end, "host"
+            return
+        assert 1.8 <= self._bits(width) <= 2.3, f"{self.now:.0f} ns: an EOP SE0 of {self._bits(width):.2f} bits"
+        data = self._decode(self._edges, self._se0_at)
+        start, self._edges = self._edges[0], []
+        gap = self._bits(start - self._last_eop)
+        previous, self._last_eop, self._last_sender = self._last_sender, end, "host"
+        self._host_packet(data, gap, previous)
+
+    def _decode(self, edges: list[float], eop: float) -> bytes:
+        bits = []
+        times = edges + [eop]
+        for a, b in zip(times, times[1:]):
+            n = round(self._bits(b - a))
+            limit = 0.15 if b == eop else 0.04
+            assert n >= 1 and abs(self._bits(b - a) - n) <= limit, \
+                f"{a:.0f} ns: {self._bits(b - a):.3f} bits between transitions"
+            bits += [0] + [1] * (n - 1)
+        unstuffed, ones, i = [], 0, 0
+        while i < len(bits):
+            unstuffed.append(bits[i])
+            ones = ones + 1 if bits[i] else 0
+            if ones == 6:
+                i += 1
+                assert i < len(bits) and bits[i] == 0, f"{edges[0]:.0f} ns: no stuffed 0 after six 1s"
+                ones = 0
+            i += 1
+        assert unstuffed[:8] == [0] * 7 + [1], f"{edges[0]:.0f} ns: bad SYNC {unstuffed[:8]}"
+        body = unstuffed[8:]
+        assert body and len(body) % 8 == 0, f"{edges[0]:.0f} ns: a packet of {len(body)} bits"
+        return _bits_to_bytes(body)
+
+    def _host_packet(self, data: bytes, gap: float, previous: str | None) -> None:
+        pid = data[0] & 0xF
+        assert data[0] >> 4 == (~pid & 0xF), f"{self.now:.0f} ns: bad PID {data[0]:#04x}"
+        name = _USB_PIDS[pid]
+        self.log.append(name if len(data) == 1 else f"{name} {data[1:].hex()}")
+        assert gap >= 2, f"{self.now:.0f} ns: the host left {gap:.2f} bits before its {name}"
+        expect = self._expect
+        self._expect = None
+        if expect and expect[0] == "handshake" and name != "ACK":
+            self.missed_handshakes += 1
+            self.log.append("no handshake")
+        if previous == "host":
+            self.packet_gaps.append(gap)
+        if expect and expect[0] == "data":
+            assert gap <= 16, f"{self.now:.0f} ns: the host left {gap:.2f} bits between a token and its data"
+        if name in ("SETUP", "OUT", "IN", "SOF"):
+            assert len(data) == 3, f"a token of {len(data)} bytes"
+            bits = _lsb_bits(data[1:])
+            assert usb_crc5(bits[:11]) == bits[11:], f"{self.now:.0f} ns: bad CRC5 on {name}"
+            addr, endp = data[1] & 0x7F, (data[1] >> 7) | ((data[2] & 0x7) << 1)
+            if addr != self.address or name == "SOF":
+                return
+            self._token = (name, endp)
+            if name == "IN":
+                self._answer_in(endp)
+            else:
+                self._expect = ("data", self._last_eop + 16 * self.bit_ns)
+        elif name in ("DATA0", "DATA1"):
+            bits = _lsb_bits(data[1:])
+            assert len(data) >= 3 and usb_crc16(bits[:-16]) == bits[-16:], f"{self.now:.0f} ns: bad CRC16"
+            if expect and expect[0] == "data":
+                self._data(name, data[1:-2])
+        elif name == "ACK":
+            if expect and expect[0] == "handshake":
+                assert 2 <= gap <= 7.5, f"{self.now:.0f} ns: the host's ACK came {gap:.2f} bits after the data"
+                self.handshake_gaps.append(gap)
+                self._delivered()
+
+    # --- endpoints -------------------------------------------------------
+
+    def _data(self, pid: str, payload: bytes) -> None:
+        kind, endp = self._token
+        if endp != 0:
+            return self._send("STALL")
+        if kind == "SETUP":
+            assert pid == "DATA0" and len(payload) == 8, f"SETUP data {pid} {payload.hex()}"
+            self._setup(payload)
+            return self._send("ACK")
+        if self._ctl and self._ctl["stage"] == "status out" and pid == "DATA1" and not payload:
+            self.log.append(f"control done: {self._ctl['request']}")
+            self._ctl = None
+            return self._send("ACK")
+        self._send("STALL")
+
+    def _setup(self, req: bytes) -> None:
+        kind, request = req[0], req[1]
+        value, length = int.from_bytes(req[2:4], "little"), int.from_bytes(req[6:8], "little")
+        self._stage_naks = self.naks
+        if (kind, request) == (0x80, 6) and (value >> 8) in self.descriptors:
+            data = self.descriptors[value >> 8][:length]
+            self._ctl = {"stage": "in", "data": data, "sent": 0, "toggle": "DATA1", "request": "GET_DESCRIPTOR"}
+        elif (kind, request) == (0x00, 5):
+            self._ctl = {"stage": "status in", "action": ("address", value & 0x7F), "request": "SET_ADDRESS"}
+        elif (kind, request) == (0x00, 9):
+            self._ctl = {"stage": "status in", "action": ("configuration", value & 0xFF), "request": "SET_CONFIGURATION"}
+        else:
+            self._ctl = {"stage": "stall", "request": req.hex()}
+
+    def _answer_in(self, endp: int) -> None:
+        if endp == 1:
+            if not self.reports:
+                return self._send("NAK")
+            return self._send(_USB_PIDS[self._toggle1], self.reports[0])
+        ctl = self._ctl
+        if not ctl or ctl["stage"] in ("stall", "status out"):
+            return self._send("STALL")
+        if self._stage_naks:
+            self._stage_naks -= 1
+            return self._send("NAK")
+        if ctl["stage"] == "status in":
+            return self._send("DATA1", b"")
+        chunk = ctl["data"][ctl["sent"]:ctl["sent"] + 8]
+        self._send(ctl["toggle"], chunk)
+
+    def _delivered(self) -> None:
+        kind, endp = self._token
+        if endp == 1:
+            self.reports.pop(0)
+            self._toggle1 ^= 0x3 ^ 0xB
+            return
+        ctl = self._ctl
+        if ctl["stage"] == "status in":
+            what, value = ctl["action"]
+            setattr(self, what, value)
+            self.log.append(f"control done: {ctl['request']}")
+            self._ctl = None
+            return
+        chunk = ctl["data"][ctl["sent"]:ctl["sent"] + 8]
+        ctl["sent"] += len(chunk)
+        ctl["toggle"] = "DATA0" if ctl["toggle"] == "DATA1" else "DATA1"
+        if len(chunk) < 8 or ctl["sent"] >= len(ctl["data"]):
+            ctl["stage"] = "status out"
+
+    # --- sending ---------------------------------------------------------
+
+    def _send(self, name: str, payload: bytes | None = None) -> None:
+        pid = {v: k for k, v in _USB_PIDS.items()}[name]
+        body = [pid | ((~pid & 0xF) << 4)]
+        bits = _lsb_bits(bytes(body))
+        stuff = True
+        if payload is not None:
+            data_bits = _lsb_bits(payload)
+            crc = usb_crc16(data_bits)
+            if self.bad_crc:
+                self.bad_crc -= 1
+                crc[0] ^= 1
+            bits += data_bits + crc
+            if self.unstuffed:
+                self.unstuffed -= 1
+                stuff = False
+        self.log.append(f"device {name}" + (f" {payload.hex()}" if payload else ""))
+        stuffed, ones = [], 0
+        for bit in [0] * 7 + [1] + bits:
+            stuffed.append(bit)
+            ones = ones + 1 if bit else 0
+            if ones == 6 and stuff:
+                stuffed.append(0)
+                ones = 0
+        bit_ns = self.bit_ns / self.rate
+        start = self._last_eop + self.response_bits * self.bit_ns
+        level, schedule = (0, 1), []
+        for n, bit in enumerate(stuffed):
+            if bit == 0:
+                level = (level[1], level[0])
+                jitter = self._rng.uniform(-self.jitter_ns, self.jitter_ns)
+                schedule.append((start + n * bit_ns + jitter, level))
+        end = start + len(stuffed) * bit_ns
+        schedule += [(end, (0, 0)), (end + 2 * bit_ns, (0, 1)), (end + 3 * bit_ns, None)]
+        self._tx = schedule
+        self._after_tx = ("handshake" if payload is not None else None, end + 2 * bit_ns)
+        self._state = _J

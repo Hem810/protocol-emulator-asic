@@ -15,7 +15,7 @@ Tiny Tapeout at 8x4 tiles. Built on the
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version passed it too: precheck, timing at 50 MHz, and all 28
-  end-to-end tests on the gate-level netlist, at 60.6% utilisation. See `docs/verification.md`.
+  end-to-end tests on the gate-level netlist, at 59.4% utilisation. See `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines.
 - **Software model (`sw/pemu/`)**: instruction set v3 (see `sw/pemu/isa.py`), an assembler, a
@@ -26,8 +26,10 @@ Tiny Tapeout at 8x4 tiles. Built on the
   (all four modes, chosen when the program is assembled), an I2C controller and an I2C target
   (START, repeated START, STOP, read, write, clock stretching), a JTAG controller (IR and DR
   scans of any length, daisy chains), a WS2812 LED driver, a 1-Wire controller (with ROM
-  search), a PS/2 host (both ways, parity on the chip) and an SWD debug probe (with a MEM-AP
-  driver). Each is tested against a bus model or against its counterpart, all eleven run on
+  search), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
+  driver) and a low-speed USB host (it enumerates a device and reads a keyboard; the chip
+  recovers the clock and answers the handshake, the host side does the rest). Each is tested
+  against a bus model or against its counterpart, all twelve run on
   the chip, and they run side by side on the four engines. SPI modes 1-3 and everything from
   JTAG on were written after the instruction set was frozen and needed no change to it, and
   neither did running them four at a time.
@@ -43,8 +45,8 @@ Tiny Tapeout at 8x4 tiles. Built on the
 | `test/` | End-to-end tests of the chip through its pins; they also run on the gate-level netlist |
 | `test/engine/` | Lockstep tests: the RTL cluster against the chip model |
 | `test/mutation.py` | Mutation check for the RTL and the firmware |
-| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py` |
-| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s` |
+| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
+| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s` |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
 | `docs/info.md` | Datasheet page used by Tiny Tapeout: pins, host interface, how to test |
 | `docs/verification.md` | How the design is verified, and what is not covered yet |

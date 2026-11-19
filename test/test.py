@@ -26,12 +26,14 @@ from bus_models import (  # noqa: E402
     SwdTarget,
     Tap,
     TapChain,
+    USB_DEVICE_DESCRIPTOR,
+    UsbDevice,
     Ws2812Chain,
     set_uio_in,
     spi_controller_steps,
     uio_drive,
 )
-from pemu import onewire, swd  # noqa: E402
+from pemu import onewire, swd, usb  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -227,6 +229,46 @@ async def attach_swd(dut, target: SwdTarget) -> None:
         driven = (int(dut.uio_oe.value) >> 1) & 1
         target.step(uio_level(dut, 0, 1), (int(dut.uio_out.value) >> 1) & 1 if driven else None)
         dut.uio_in.value = target.swdio() << 1
+
+
+async def attach_usb(dut, device: UsbDevice) -> None:
+    """Low-speed USB device on uio[0] (D+) and uio[1] (D-): its pull-up on D-, and pull-downs."""
+    while True:
+        await FallingEdge(dut.clk)
+        oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+        device.step(*[(out >> bit) & 1 if (oe >> bit) & 1 else None for bit in (0, 1)])
+        dp, dm = device.lines()
+        dut.uio_in.value = dp | (dm << 1)
+
+
+def usb_link(chip: "Chip", bit_clocks: int):
+    """exchange(commands) for pemu.usb, over SPI: keep the FIFOs moving until the commands are
+    taken (and, if there is a RECEIVE among them, until a flag is up), then a few bit times more."""
+
+    async def exchange(commands: bytes) -> tuple[bytes, int]:
+        to_send, received = bytearray(commands), bytearray()
+        reply = usb.expects_reply(commands)
+        for _ in range(2000):
+            status = await chip.status()
+            if to_send and status.tx_room:
+                chunk = bytes(to_send[: status.tx_room])
+                del to_send[: len(chunk)]
+                await chip.transfer(host.write(host.REG_FIFO, chunk))
+            if status.rx_level:
+                received += (await chip.transfer(host.read(host.REG_FIFO, status.rx_level)))[1:]
+            if not to_send and status.tx_level == 0 and (status.flagged or not reply):
+                break
+        else:
+            raise AssertionError("the firmware never finished the commands")
+        await ClockCycles(chip.dut.clk, 30 * bit_clocks)  # a handshake, or the last EOP
+        status = await chip.status()
+        if status.rx_level:
+            received += (await chip.transfer(host.read(host.REG_FIFO, status.rx_level)))[1:]
+        flags = (await chip.transfer(host.read(host.REG_FLAGS, 1)))[1]
+        await chip.transfer(host.write(host.REG_FLAGS, [flags]))
+        return bytes(received), flags
+
+    return exchange
 
 
 async def attach_i2c_target(dut, target: I2cTarget) -> None:
@@ -474,6 +516,27 @@ async def test_ps2_host(dut):
     reply = await chip.exchange(b"\xed", 3)  # a command, while the keyboard has keys to send
     assert device.received == [0xED]
     assert sorted(reply) == sorted(b"\x1c\xf0\xfa")
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def test_usb_host(dut):
+    # At about a fifth of its speed (a bit is 160 clocks, 3.2 us), so that the SPI host keeps the
+    # FIFOs moving.
+    chip = Chip(dut)
+    await chip.reset()
+    prog = firmware("usb_host.s")
+    prog.clkdiv *= 5
+    bit_clocks = 16 * prog.clkdiv
+    device = UsbDevice(tick_ns=20, bit_ns=20 * bit_clocks, rate=1.01, jitter_ns=20 * bit_clocks * 0.06)
+    cocotb.start_soon(attach_usb(dut, device))
+    await chip.start(prog)
+    exchange = usb_link(chip, bit_clocks)
+    host_ = usb.UsbHost()
+    await usb.drive_async(host_.bus_reset(), exchange)
+    assert device.resets == 1
+    assert await usb.drive_async(host_.get_descriptor(0, usb.DESC_DEVICE, 18), exchange) == USB_DEVICE_DESCRIPTOR
+    await usb.drive_async(host_.set_address(0, 9), exchange)
+    assert device.address == 9 and device.missed_handshakes == 0
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")

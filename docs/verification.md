@@ -67,6 +67,20 @@ being right, the tests check:
   power-up, memory written and read back, posted reads with auto-increment, WAIT retried,
   FAULT and a parity error reported.
 
+- **Low-speed USB:** the device model times the host's transitions with its own clock and
+  decodes NRZI, bit stuffing and the SYNC itself. It checks the PIDs, and the CRC5 and CRC16
+  with its own shift-register CRCs (they agree with the host driver's, written differently,
+  on every token and on random data, and with bytes from real bus captures). It also checks
+  that each host transition is within 25 ns of its place, the width of the host's EOP, and the
+  gaps on the bus: at least 2 bit times before any host packet, data within 16 bit times of
+  its token, the handshake within 7.5 bit times of the device's data, and never the host
+  driving while the device does. It answers 2 to 7.5 bit times after the host, with its clock
+  off and its transitions moved at random, and can NAK, leave out bit stuffing or send a bad
+  CRC. Tests: enumeration, keyboard reports with NAKs between them, runs of 1s both ways, a
+  device clock 1.5% off either way with each transition moved by up to 75 ns, late and early
+  replies, a timeout of 16 to 18 bit times, a stuffing error (the packet is not acknowledged
+  and comes again) and a bad CRC (acknowledged by the chip, caught by the host).
+
 ## Firmware on several engines
 
 `sw/tests/test_multi.py` runs the firmware in the chip model (`sw/pemu/chip.py`), several
@@ -76,6 +90,9 @@ programs at a time, each loaded through the same host code that drives the real 
   device model, and WS2812 LEDs, on four engines with four clock dividers. The UART transmitter
   is looped back into the receiver, and the LED and SPI models check their timing as before.
 - **One program on two engines:** the UART transmitter on two pins at two speeds.
+- **USB beside three other protocols:** the USB host, in five blocks, enumerates a device with
+  a clock 1% fast and jittery transitions while UART out and back and the LEDs run on the other
+  three engines: every block of program memory in use.
 - **The chip talking to itself:** the I2C controller and target on two engines, sharing SCL and
   SDA with only pull-ups, with the I2C bus timing checked; and the SPI controller and target on
   two engines in all four modes.
@@ -97,7 +114,7 @@ difference.
 
 Three kinds of run:
 
-- **The firmware.** Each of the eleven programs, with its bus model attached, at its own clock
+- **The firmware.** Each of the twelve programs, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
   three); the two SPI programs in all four modes. The I2C target is fed what it saw when the
   I2C controller firmware talked to it in the emulator.
@@ -143,8 +160,9 @@ chip's clock, and device models sit on the program's pins.
   controller reads the IDCODEs of a two-TAP chain and writes and reads one TAP's USER register
   past the other in BYPASS, the WS2812 driver lights two LEDs, the 1-Wire controller reads a
   device's ROM, the PS/2 host sends a command while the keyboard has keys to send, the SWD
-  controller connects and writes and reads a debug register, and the I2C controller reads a
-  register from the I2C device with clock stretching on every bit. The UART receiver is fed
+  controller connects and writes and reads a debug register, the I2C controller reads a
+  register from the I2C device with clock stretching on every bit, and the USB host resets a
+  device, reads its device descriptor and gives it an address. The UART receiver is fed
   bytes on `ui[3]`, the SPI target is driven by an SPI controller, and the I2C target is
   written to and read by the I2C controller firmware running in the emulator. A second
   program is loaded without a reset in between.
@@ -152,15 +170,17 @@ chip's clock, and device models sit on the program's pins.
   another; the I2C controller and target on two engines talking over the chip's own pins with
   pull-ups; and a program loaded and started on one engine while another keeps running. 1-Wire and PS/2 run at a tenth of their clock
   divider, with their bus models counting each clock as 200 ns: the chip as it would run from
-  a 5 MHz clock, in a tenth of the simulation time.
+  a 5 MHz clock, in a tenth of the simulation time. USB runs the other way, at a fifth of its
+  speed (a bit is 3.2 us), so that the test's SPI host, which polls the status register
+  between transfers, keeps the 4-byte FIFOs moving.
 
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 79 firmware
+runs the tests. A change the tests do not catch is a gap in the tests. There are 94 firmware
 mutants, 18 host-interface mutants and 47 engine and cluster mutants (the engine's 27 from v2,
 and 20 for v3: the shared pins, the program memory blocks and their held writes, the start
-address and the registers), and all 144 are caught. A mutant that hangs the simulator is stopped after 15
+address and the registers), and all 159 are caught. A mutant that hangs the simulator is stopped after 15
 minutes and counts as caught.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
@@ -196,21 +216,30 @@ Moving to four engines found one more:
   spun on it for hours. The mutation check now has a timeout, and that mutant was replaced by
   one that simulates.
 
+Low-speed USB found two:
+
+- The USB device model allowed the host's transitions to be 0.15 bit out, as loose as it has to
+  be for a device. So a host whose first bit of each byte was a tick short passed. The standard
+  allows a host 25 ns, and the model now checks that.
+- Every test device answered within 6.5 bit times, so a host that gave up after 7 passed. A test
+  now measures the timeout (16 to 18 bit times), and a device answers at 7.5.
+
 ## The Tiny Tapeout flow
 
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (commit `0f05106`) | v2 (commit `4e9951a`) | v3 (commit `cf63bbd`) |
-| --- | --- | --- | --- |
-| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions |
-| Precheck | passed | passed | passed |
-| Setup, hold violations | none | none | none (worst setup slack 2.1 ns, slow corner) |
-| Slew, capacitance, antenna violations | none | none | 22 slew (slow corner only), 14 capacitance, 1 antenna net: warnings, see below |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% | 60.6% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min |
+| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) |
+| --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions |
+| Precheck | passed | passed | passed | passed |
+| Setup, hold violations | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns |
+| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
@@ -219,21 +248,34 @@ v3 came out at 60.6%, not the 44% that scaling v2 by the Yosys cell count predic
 grew in proportion (1,327 to 5,239), but buffers grew faster: about 16,400 of the 46,061 cells
 are buffers, inserted to drive the program memory's write path and to fix hold times.
 
-v3's slew, capacitance and antenna violations are warnings, and the precheck passed with them.
-All of them are in the program memory's write path, which fans out to every word:
+The slew, capacitance and antenna counts are warnings; the precheck passes with them. In the
+first v3 run (`cf63bbd`) all of them were in the program memory's write path, which fanned out
+to every word:
 
 - each bit of the instruction being written (the high byte held in `prog_hi`, and the bus
-  write data) drives one input of each of the 256 words, through a tree of small buffers; a few
-  of those buffers drive more than their limit, and one long branch breaks the antenna rule;
-- the word-select decode for one 32-word block drives 32 words.
+  write data) drove one input of each of the 256 words, through a tree of small buffers; a few
+  of those buffers drove more than their limit, and one long branch broke the antenna rule;
+- the word-select decode for one 32-word block drove 32 words.
 
-This path is used only while the host loads a program, and it meets timing, but it would only
-get worse as the chip fills. Since that run each block of program memory holds its own copy of
-a write for a clock before it goes in (`src/pemu_progmem.v`), so a write bit drives the 32
-words of one block, from a register beside them. A read on the clock the held write goes in
-returns the held word, so the chip behaves as before, clock for clock; the chip model did not
-change, and a new lockstep test covers the one case where the difference could show. This
-version has not been through the flow yet.
+So each block of program memory now holds its own copy of a write for a clock before it goes
+in (`src/pemu_progmem.v`, commit `2e534bd`), and a write bit drives the 32 words of one block
+from a register beside them. A read on the clock the held write goes in returns the held word,
+so the chip behaves as before, clock for clock; the chip model did not change, and a lockstep
+test covers the one case where the difference could show. In the flow this removed the
+antenna violation and 20 of the 22 slew warnings, saved about 4,000 cells, and the setup slack
+at the slow corner went from 2.1 ns to 5.1 ns, although the change put a multiplexer on the
+fetch path. The build was an hour shorter.
+
+The 14 capacitance warnings that are left are a different kind. None is a large fanout: each
+is a small buffer driving 8 to 17 loads on a wire that crosses the die. They carry the shared
+program-write registers (`prog_hi` and `prog_addr`, out to the eight blocks) and the bus write
+data (out to every engine's registers), signals that have to reach all over the chip whatever
+the RTL does. The worst is 25% over the 0.3 pF limit. The flow sizes buffers for slew and
+capacitance once, before routing, from estimated wire lengths, and the step that does it again
+with the routed wires (`RUN_POST_GRT_DESIGN_REPAIR` in LibreLane) is off in the Tiny Tapeout
+configuration. Timing is computed with the real loads and passes, and so do the gate-level
+tests. `src/config.json` now turns that step on; the next run of the flow shows whether it
+clears them.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.

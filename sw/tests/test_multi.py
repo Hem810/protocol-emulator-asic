@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 import test_i2c_target as i2c
-from bus_models import SpiTarget, Ws2812Chain
-from pemu import host
+from bus_models import USB_DEVICE_DESCRIPTOR, SpiTarget, UsbDevice, Ws2812Chain
+from pemu import host, usb
 from pemu.asm import assemble
 from pemu.chip import Chip
 from test_i2c import check_timing
@@ -148,6 +148,61 @@ def test_four_protocols_side_by_side():
     assert bytes(board.inbox[2]) == b"\xa0\xa1\xa2"
     assert target.transactions == [b"\x9f\x00\x01"]
     assert chain.colours == colours
+
+
+def usb_link(board: Board, engine: int):
+    """exchange(commands) for pemu.usb, through the host interface: send them, and once the
+    program is back waiting for a command, the bytes it received and the flags it raised."""
+    emu = board.chip.engines[engine]
+    origin = board.layout.programs[engine].origin
+
+    def exchange(commands: bytes) -> tuple[bytes, int]:
+        start = len(board.inbox[engine])
+        board.send(engine, commands)
+        board.run_until(lambda: not board.outbox[engine] and not emu.tx_fifo and emu.pc == origin
+                        and not emu.delay, 1_000_000, step=32)
+        board.run(4 * 32 * 2)  # four bit times, then the last bytes
+        flags = board.chip.transact(host.read(host.REG_FLAGS, 1, engine))[1]
+        board.chip.transact(host.write(host.REG_FLAGS, [flags], engine))
+        return bytes(board.inbox[engine][start:]), flags
+
+    return exchange
+
+
+def test_usb_beside_three_other_protocols():
+    # USB takes five blocks of program memory; UART out and back and the LEDs fill the rest.
+    board = Board()
+    usb_host, uart_tx, uart_rx, leds = (firmware(name) for name in ("usb_host.s", "uart_tx.s", "uart_rx.s", "ws2812.s"))
+    device = UsbDevice(tick_ns=20, bit_ns=32 * 20, rate=1.01, jitter_ns=40)  # 16 ticks of 2 clocks
+    chain = Ws2812Chain(1, tick_ns=20)
+
+    def wiring(chip: Chip) -> None:
+        drive = [(chip.uio_out >> bit) & 1 if (chip.uio_oe >> bit) & 1 else None for bit in (0, 1)]
+        device.step(*drive)
+        dp, dm = device.lines()
+        chip.uio_in = dp | (dm << 1)
+        chip.ui_in = ((chip.uo_out >> 4) & 1) << 3  # UART TX looped back to UART RX
+        chain.step(chip.uo_out & 1)
+
+    board.devices.append(wiring)
+    for engine, prog in enumerate((usb_host, uart_tx, uart_rx, leds)):
+        board.load(engine, prog)
+    assert sorted(board.layout.owners()) == [0, 0, 0, 0, 0, 1, 2, 3], "every block in use"
+    board.start(0, 1, 3)
+    board.run(2000)  # the receiver must see the line idle before it starts
+    board.start(2)
+    board.send(1, b"USB!")
+    board.send(3, b"\x10\x20\x30")
+
+    host_ = usb.blocking(usb_link(board, 0))
+    host_.bus_reset()
+    assert host_.get_descriptor(0, usb.DESC_DEVICE, 18) == USB_DEVICE_DESCRIPTOR
+    host_.set_address(0, 7)
+    assert device.address == 7 and device.missed_handshakes == 0
+    board.run_until(lambda: len(board.inbox[2]) == 4, 100_000)
+    board.run(3000)  # the LEDs latch after 50 us low
+    assert bytes(board.inbox[2]) == b"USB!"
+    assert chain.colours == [(0x10, 0x20, 0x30)]
 
 
 def test_one_program_on_two_engines_at_two_speeds():
