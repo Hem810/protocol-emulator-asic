@@ -5,7 +5,7 @@ VENV := $(CURDIR)/.venv/bin
 
 SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
 
-.PHONY: test test-sw test-rtl mutation lint synth clean
+.PHONY: test test-sw test-rtl formal mutation lint synth clean
 
 test: test-sw test-rtl
 
@@ -20,6 +20,10 @@ test-rtl:
 	cd test && $(VENV)/python -m cocotb_tools.check_results results.xml
 	PATH="$(VENV):$$PATH" $(MAKE) -C test/engine -B
 	cd test/engine && $(VENV)/python -m cocotb_tools.check_results results.xml
+
+# Prove the properties in the RTL's `ifdef FORMAL` blocks with Yosys and Z3
+formal:
+	$(VENV)/python formal/run.py
 
 # Break the RTL and the firmware on purpose and check that the tests notice
 mutation:
@@ -42,3 +46,4 @@ synth:
 clean:
 	rm -rf test/sim_build test/results.xml test/tb.fst test/__pycache__
 	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_cluster.fst
+	rm -rf formal/logs

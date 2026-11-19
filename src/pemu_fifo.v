@@ -52,4 +52,53 @@ module pemu_fifo #(
     end
   end
 
+`ifdef FORMAL
+  // The FIFO is a queue (formal/run.py proves it): next to it, a queue of up
+  // to four entries kept as a shift register, oldest first, written from the
+  // description at the top and nothing else. Whatever the inputs do, the two
+  // hold the same entries and agree on full, empty, the level and the oldest
+  // entry.
+  reg [WIDTH-1:0] f_q[0:3];
+  reg [2:0] f_n;
+  reg f_past_valid = 1'b0;
+  wire f_push = wr && f_n != 3'd4;
+  wire f_pop = rd && f_n != 3'd0;
+
+  initial assume (!rst_n);
+
+  always @(posedge clk) begin
+    f_past_valid <= 1'b1;
+    if (!rst_n || clear) begin
+      f_n <= 3'd0;
+    end else begin
+      if (f_pop) begin
+        f_q[0] <= f_q[1];
+        f_q[1] <= f_q[2];
+        f_q[2] <= f_q[3];
+      end
+      if (f_push) f_q[f_n-{2'b00, f_pop}] <= wdata;
+      f_n <= f_n + {2'b00, f_push} - {2'b00, f_pop};
+    end
+  end
+
+  genvar f_i;
+  generate
+    for (f_i = 0; f_i < 4; f_i = f_i + 1) begin : g_f_entry
+      wire [1:0] f_at = rptr + f_i;
+      always @(*) if (f_past_valid && f_i < f_n) assert (mem[f_at] == f_q[f_i]);
+    end
+  endgenerate
+
+  always @(*) begin
+    if (f_past_valid) begin
+      assert (f_n <= 3'd4);
+      assert (level == f_n);
+      assert (full == (f_n == 3'd4));
+      assert (empty == (f_n == 3'd0));
+      if (f_n != 3'd0) assert (rdata == f_q[0]);
+      assert (wptr == rptr + f_n[1:0]);  // (how the pointers relate; needed for the proof)
+    end
+  end
+`endif
+
 endmodule

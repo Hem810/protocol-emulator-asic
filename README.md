@@ -17,7 +17,9 @@ Tiny Tapeout at 8x4 tiles. Built on the
   utilisation of 8x4 tiles. This version passed it too: precheck, timing at 50 MHz, and all 28
   end-to-end tests on the gate-level netlist, at 59.4% utilisation. See `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
-  programs at once, and on 120,000 ticks of random programs placed on random engines.
+  programs at once, and on 120,000 ticks of random programs placed on random engines. The
+  FIFOs, the program memory and the SPI interface are also proved formally against reference
+  models, for every input sequence (`formal/run.py`).
 - **Software model (`sw/pemu/`)**: instruction set v3 (see `sw/pemu/isa.py`), an assembler, a
   tick-accurate emulator of one engine and a model of the whole chip (`chip.py`) that takes
   the same SPI bytes as the real one. Iterate on the architecture here first; the model is the
@@ -45,6 +47,7 @@ Tiny Tapeout at 8x4 tiles. Built on the
 | `test/` | End-to-end tests of the chip through its pins; they also run on the gate-level netlist |
 | `test/engine/` | Lockstep tests: the RTL cluster against the chip model |
 | `test/mutation.py` | Mutation check for the RTL and the firmware |
+| `formal/run.py` | Formal proofs of the properties in the RTL's `ifdef FORMAL` blocks (Yosys and Z3) |
 | `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
 | `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s` |
 | `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
@@ -59,6 +62,7 @@ Needs Python 3.10+ and Icarus Verilog (`brew install icarus-verilog`).
 
     python3 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
     make test        # or: make test-sw / make test-rtl
+    make formal      # prove the FIFO, memory and SPI interface properties (Yosys; Z3 comes from pip)
     make mutation    # break the RTL and firmware on purpose; the tests must notice
     make lint        # Verilator lint (brew install verilator)
     make synth       # rough cell count and longest path with Yosys (brew install yosys)

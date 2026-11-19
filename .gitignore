@@ -18,3 +18,4 @@ __pycache__/
 .pytest_cache/
 sim_build/
 results.xml
+formal/logs/

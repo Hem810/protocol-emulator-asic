@@ -11,9 +11,11 @@ of it, and a mutation check then tests the tests.
 | Firmware on several engines at once | The same bus models, and each other | `sw/tests/test_multi.py` |
 | RTL: the four engines with their memory, pins and registers | The chip model, compared at every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
+| RTL: the FIFOs, the program memory, the SPI interface | Reference models, proved equal for every input sequence | `formal/run.py` |
 | All of the tests | Deliberately broken RTL and firmware | `test/mutation.py` |
 
-Run everything with `make test`, and the mutation check with `make mutation`.
+Run everything with `make test`, the proofs with `make formal`, and the mutation check with
+`make mutation`.
 
 ## Firmware against bus models
 
@@ -174,14 +176,51 @@ chip's clock, and device models sit on the program's pins.
   speed (a bit is 3.2 us), so that the test's SPI host, which polls the status register
   between transfers, keeps the 4-byte FIFOs moving.
 
+## Formal checks
+
+Simulation shows that the RTL is right for the inputs the tests give it. `formal/run.py`
+proves three modules right for every input sequence. Each module's properties sit in an
+`ifdef FORMAL` block at the end of its own source, which synthesis, lint and simulation never
+see: a reference model written from the module's description, and assertions that the module
+and the model agree. Yosys turns each module into SMT-LIB, and `yosys-smtbmc` with Z3 proves
+the assertions twice over: on every clock from reset up to a bound, and by induction (if they
+hold for k clocks in a row, they hold on the next, from any state). Together that is every
+clock, for ever. Each runs in a few seconds; CI runs them on every push.
+
+| Check | Reference model | Proved |
+| --- | --- | --- |
+| `pemu_fifo.v` | A queue of up to four entries, kept as a shift register | The same entries in the same order, and the same level, full, empty and oldest entry, whatever is written, read and cleared, including writes when full and reads when empty |
+| `pemu_progmem.v` (one block, 32 words) | The memory as it was before writes were held: it writes at once | Reads the same, clock for clock |
+| `pemu_host.v` | An SPI decoder that counts rising SCK edges from CS falling | When each register access happens and to which register, what is written, when a FIFO byte is taken, and what MISO shows on every rising edge, for any transaction and any CS or reset in the middle of one |
+
+The assumptions are what the rest of the chip promises, and each is stated where it is made:
+the SPI host uses mode 0 (SCK low when CS falls); and the program memory's read address does
+not change from a write to the next clock, and nothing writes it during reset. Without the
+address assumption the memory proof fails, which shows that the held writes really depend on
+it. The cluster keeps it by construction (`src/pemu_progmem.v` says why), and the host
+interface proof covers the reset half.
+
+That last part found something. The comment in the memory said the host interface makes no
+register accesses in reset, but its write and read strobes were combinational, so a reset
+arriving on the last SCK edge of a byte could still make one access on its first clock. Only
+a program memory word could have been written that way, and a program loaded across a reset
+is lost anyway, but the claim was not true. The strobes are now gated with the reset, and the
+proof shows it.
+
+The proofs catch every mutant in these three modules on their own (13, `make mutation` runs
+them as the `formal` group), including two that no simulation test can see: a register access
+on the first clock of a reset, and a FIFO that ignores CLEAR (the end-to-end tests clear FIFOs
+through `pemu_core.v`, whose own mutant is caught).
+
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
 runs the tests. A change the tests do not catch is a gap in the tests. There are 94 firmware
 mutants, 18 host-interface mutants and 47 engine and cluster mutants (the engine's 27 from v2,
 and 20 for v3: the shared pins, the program memory blocks and their held writes, the start
-address and the registers), and all 159 are caught. A mutant that hangs the simulator is stopped after 15
-minutes and counts as caught.
+address and the registers), and all 159 are caught. The 13 mutants in the modules with formal
+properties, two of them only there, are also run against the proofs alone, and all are caught.
+A mutant that hangs the simulator is stopped after 15 minutes and counts as caught.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -291,17 +330,18 @@ Locally:
 
 - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
   because the template calls the top-level file `project.v`.)
-- `make synth`: Yosys maps the chip to about 17,400 generic gates and flip-flops (v2: 4,900),
-  with a longest path of 33 gates (v2: 28). Before the held program writes it was 19,400
-  and 29. The held write adds one 2-to-1 multiplexer to the fetch path. The rest of the
-  difference is how ABC happens to map the same logic: with the held write but without that
-  multiplexer, the path comes out at 31. This is a rough guide only: it uses no IHP cells and
+- `make synth`: Yosys maps the chip to about 18,000 generic gates and flip-flops (v2: 4,900),
+  with a longest path of 31 to 33 gates depending on the run (v2: 28). Before the held program
+  writes it was 19,400 and 29. The held write adds one 2-to-1 multiplexer to the fetch path.
+  The rest of the difference is how ABC happens to map the same logic: with the held write but
+  without that multiplexer, the path came out at 31. This is a rough guide only: it uses no IHP cells and
   does no placement or routing, and only the flow's timing analysis says what the change
   costs.
 
 ## Not covered yet
 
-- No formal properties and no FPGA run.
+- No FPGA run. Formal properties cover the FIFOs, the program memory and the SPI interface,
+  not the engine or the cluster: those are checked against the chip model in simulation.
 - The top level synchronises every input, so a program sees its inputs two clocks late. The
   emulator does not model this. The end-to-end tests run with it at each program's own clock
   divider (a tenth of it for 1-Wire and PS/2); a program running at one or two clocks per tick

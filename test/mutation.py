@@ -4,10 +4,12 @@
 Each mutant is a small change to the RTL or to a firmware program. Firmware
 mutants are run against the bus-model tests in sw/tests, host-interface mutants
 against the end-to-end tests in test/, and engine mutants against the lockstep
-tests in test/engine. A mutant that survives is a gap in the tests.
+tests in test/engine. The mutants in the modules that have formal properties
+are also run against the formal checks (formal/run.py) on their own. A mutant
+that survives is a gap in the tests.
 
 Run with `make mutation`, or name the groups to run:
-`python test/mutation.py firmware host engine`. Files are restored after every
+`python test/mutation.py firmware host engine formal`. Files are restored after every
 mutant.
 """
 
@@ -329,6 +331,21 @@ def host_tests_pass() -> bool:
     return cocotb_tests_pass(ROOT / "test")
 
 
+# Mutants for the formal checks: every RTL and host mutant in a module that has
+# properties, and these, which no simulation test can see.
+FORMAL_SOURCES = ("pemu_fifo.v", "pemu_progmem.v", "pemu_host.v")
+FORMAL_ONLY = [
+    ("pemu_host.v", "byte_done && have_cmd && rst_n;", "byte_done && have_cmd;",
+     "a register access on the first clock of a reset"),
+    ("pemu_fifo.v", "    if (!rst_n || clear) begin\n      wptr  <= 2'd0;", "    if (!rst_n) begin\n      wptr  <= 2'd0;",
+     "CLEAR leaves the FIFO full"),
+]
+
+
+def formal_proves() -> bool:
+    return subprocess.run([sys.executable, str(ROOT / "formal" / "run.py")], capture_output=True).returncode == 0
+
+
 def firmware_tests_pass() -> bool:
     result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests"], cwd=ROOT / "sw", capture_output=True)
     return result.returncode == 0
@@ -358,6 +375,7 @@ GROUPS = {
     "firmware": ("firmware", ROOT / "sw" / "programs", FIRMWARE, firmware_tests_pass),
     "host": ("host interface", ROOT / "src", HOST, host_tests_pass),
     "engine": ("engine", ROOT / "src", RTL, rtl_tests_pass),
+    "formal": ("formal", ROOT / "src", [m for m in RTL + HOST if m[0] in FORMAL_SOURCES] + FORMAL_ONLY, formal_proves),
 }
 
 

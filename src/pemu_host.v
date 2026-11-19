@@ -72,7 +72,7 @@ module pemu_host (
 
   wire [7:0] byte_in   = {sh_in, spi_mosi};
   wire       byte_done = sck_rise && (bit_cnt == 3'd7);
-  wire       data_done = byte_done && have_cmd;
+  wire       data_done = byte_done && have_cmd && rst_n;  // no register access in reset
 
   assign spi_miso  = sh_out[7];
   assign bus_sel   = selected;
@@ -127,5 +127,87 @@ module pemu_host (
       end
     end
   end
+
+`ifdef FORMAL
+  // The interface does what the comment at the top says (formal/run.py proves
+  // it). A reference decoder, written from that description, counts SCK
+  // rising edges from the moment CS falls, and from that alone says when each
+  // register access happens, which register it is for, what is written, and
+  // what MISO shows at each rising edge. One assumption: SPI mode 0, so SCK is
+  // low when CS falls.
+  reg       f_past_valid = 1'b0;
+  reg       f_cs_q, f_sck_q;  // the inputs a clock ago
+  reg [2:0] f_bit;            // rising edges so far in this byte
+  reg       f_cmd_in;         // the command byte has arrived
+  reg [7:0] f_cmd;
+  reg [6:0] f_last;           // the last seven MOSI bits
+  reg [4:0] f_reg;            // the register for the current data byte
+  reg [7:0] f_out;            // the byte going out on MISO
+  reg       f_valid;          // it is a FIFO byte
+  wire       f_sel = !spi_cs_n;
+  wire       f_rise = f_sel && !f_cs_q && spi_sck && !f_sck_q;
+  wire       f_fall = f_sel && !f_cs_q && !spi_sck && f_sck_q;
+  wire       f_end = f_rise && f_bit == 3'd7;  // the last bit of a byte
+  wire [7:0] f_byte = {f_last, spi_mosi};
+  wire       f_read = f_cmd_in && f_cmd[7];
+
+  initial assume (!rst_n);
+  always @(*) if (f_sel && f_cs_q) assume (!spi_sck);
+
+  always @(posedge clk) begin
+    f_past_valid <= 1'b1;
+    if (!rst_n) begin
+      f_cs_q   <= 1'b1;
+      f_sck_q  <= 1'b0;
+      f_last   <= 7'd0;
+      f_bit    <= 3'd0;
+      f_cmd_in <= 1'b0;
+      f_valid  <= 1'b0;
+    end else begin
+      f_cs_q  <= spi_cs_n;
+      f_sck_q <= spi_sck;
+      if (!f_sel) begin
+        f_bit    <= 3'd0;
+        f_cmd_in <= 1'b0;
+        f_valid  <= 1'b0;
+      end else begin
+        if (f_cs_q) f_out <= summary;  // CS has just fallen
+        if (f_rise) begin
+          f_last <= f_byte[6:0];
+          f_bit  <= f_bit + 3'd1;
+          if (f_end && !f_cmd_in) begin
+            f_cmd_in <= 1'b1;
+            f_cmd    <= f_byte;
+            f_reg    <= f_byte[4:0];
+          end else if (f_end && f_reg != 5'd1 && f_reg < 5'd21) begin
+            f_reg <= f_reg + 5'd1;
+          end
+        end
+        if (f_fall && f_bit == 3'd0) begin  // a byte is done: the next one goes out
+          f_out   <= f_read ? bus_rdata : 8'h00;
+          f_valid <= f_read && bus_rvalid;
+        end
+      end
+    end
+  end
+
+  wire [2:0] f_shifted = f_sck_q ? f_bit - 3'd1 : f_bit;  // MISO shifts on falling edges
+  always @(*) begin
+    if (f_past_valid) begin
+      // What the rest of the chip sees
+      assert (bus_sel == f_sel);
+      assert (bus_wr == (rst_n && f_end && f_cmd_in && !f_cmd[7]));
+      assert (bus_rd == (rst_n && f_end && f_read && f_valid));
+      if (bus_wr) assert (bus_wdata == f_byte);
+      if (f_cmd_in) assert (bus_engine == f_cmd[6:5] && bus_reg == f_reg);
+      if (f_rise) assert (spi_miso == f_out[3'd7-f_bit]);
+      // How the state relates to the reference's (needed for the proof)
+      assert (cs_n_q == f_cs_q && sck_q == f_sck_q);
+      assert (bit_cnt == f_bit && have_cmd == f_cmd_in && is_read == f_read && rd_valid == f_valid);
+      assert (sh_in == f_last);
+      if (!cs_n_q) assert (sh_out == f_out << f_shifted);
+    end
+  end
+`endif
 
 endmodule
