@@ -232,6 +232,9 @@ class Chip:
             side_pin=regs["pincfg"] & 0xF,
             escape_pin=regs["esc_pin"],
             escape_addr=regs["esc_addr"],
+            timeout=regs["timeout"] or isa.MAX_TIMEOUT,
+            crc_poly=regs["crc_poly_l"] | (regs["crc_poly_h"] << 8),
+            crc_check=regs["crc_check_l"] | (regs["crc_check_h"] << 8),
         )
         e.start, e.last = regs["start"], regs["last"]
 
@@ -280,6 +283,11 @@ SETTINGS = {
     "esc_addr": host.REG_ESC_ADDR,
     "start": host.REG_START,
     "last": host.REG_LAST,
+    "crc_poly_l": host.REG_CRC_POLY_L,
+    "crc_poly_h": host.REG_CRC_POLY_H,
+    "crc_check_l": host.REG_CRC_CHECK_L,
+    "crc_check_h": host.REG_CRC_CHECK_H,
+    "timeout": host.REG_TIMEOUT,
 }
 SETTINGS_ALL = ["clkdiv", *SETTINGS]
 SETTING_MASKS = {"pincfg": 0x1F, "esc_pin": 0x0F}

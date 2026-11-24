@@ -61,11 +61,11 @@ def test_settings_read_back_and_are_locked_while_their_engine_runs():
     load(chip, layout, 1, prog)
     placed = layout.programs[1]
     expected = host.settings(placed)
-    read_back = host.read(host.REG_CLKDIV_L, 8, engine=1)
+    read_back = host.read(host.REG_CLKDIV_L, 13, engine=1)
     assert list(do(chip, read_back)[0][1:]) == expected
 
     start(chip, 1)
-    do(chip, host.write(host.REG_CLKDIV_L, [9] * 8, engine=1))
+    do(chip, host.write(host.REG_CLKDIV_L, [9] * 13, engine=1))
     assert list(do(chip, read_back)[0][1:]) == expected
     # Another engine's settings are not locked by engine 1 running.
     do(chip, host.write(host.REG_CLKDIV_L, [9, 0, 0x1F, 0xFF, 0x1F], engine=2))

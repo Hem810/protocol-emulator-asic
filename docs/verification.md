@@ -215,12 +215,14 @@ through `pemu_core.v`, whose own mutant is caught).
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 94 firmware
-mutants, 18 host-interface mutants and 47 engine and cluster mutants (the engine's 27 from v2,
-and 20 for v3: the shared pins, the program memory blocks and their held writes, the start
-address and the registers), and all 159 are caught. The 13 mutants in the modules with formal
+runs the tests. A change the tests do not catch is a gap in the tests. There are 96 firmware
+mutants, 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+20 for v3: the shared pins, the program memory blocks and their held writes, the start address
+and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
+173 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
-A mutant that hangs the simulator is stopped after 15 minutes and counts as caught.
+A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
+counts as caught.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -262,6 +264,23 @@ Low-speed USB found two:
   allows a host 25 ns, and the model now checks that.
 - Every test device answered within 6.5 bit times, so a host that gave up after 7 passed. A test
   now measures the timeout (16 to 18 bit times), and a device answers at 7.5.
+
+Instruction set v4 found three more:
+
+- At 32 ticks a bit, the v4 host's tick is 21 ns, inside the 25 ns, and the same mutant, the
+  first bit of each byte a tick short, passed again. The standard also limits the error over two
+  transitions in a row (paired transitions), and a bit a tick short breaks that limit. The model
+  now checks it too.
+- With a CRC the chip checks, a host that never acknowledges anything hung the tests instead of
+  failing them: the device sent the same packet for ever and the USB driver (`sw/pemu/usb.py`)
+  asked again for ever, as it did not count a repeated packet as a retry. It does now, and the
+  mutation check also stops the software tests after 15 minutes.
+- Nothing let a WATCH run to its longest timeout, 256 ticks (the register holds 0): the random
+  programs' pins change too often. A lockstep test now runs watches of 256, 255 and 1 ticks.
+
+One v4 mutant survived because it changed nothing: a WATCH that took its pin's level on every
+tick instead of only the first. Any change ends a watch, so until then the level is the one it
+started with. It was replaced by one that does change the behaviour.
 
 ## The Tiny Tapeout flow
 
@@ -322,6 +341,9 @@ setup or hold violations (4.7 ns of setup slack at the slow corner), 3 slew warn
 antenna violations, 41,982 cells at 59.4%, and all 29 end-to-end tests passed on the
 gate-level netlist, the USB host among them (10 minutes of the gate-level run). The setting
 has been taken out again, so the configuration is the Tiny Tapeout default.
+
+Instruction set v4 (the CRC unit and `watch`) has not been through the flow yet. Yosys puts it
+at about 18,800 generic cells against 18,000 for v3, with the longest path unchanged.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.

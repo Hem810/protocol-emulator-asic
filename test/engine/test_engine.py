@@ -53,17 +53,19 @@ from test_i2c import ADDR, REGISTER_READ  # noqa: E402
 from test_spi import mode_defines as spi_controller_mode  # noqa: E402
 from test_spi_target import mode_defines as spi_target_mode  # noqa: E402
 
-STALLERS = ("wait", "pull", "peek", "push")
+STALLERS = ("wait", "pull", "peek", "push", "watch")
 RANDOM_SIZE = 64  # instructions, at most, in a random program
 
 
 def describe(ins: Instr) -> str:
     """Name of an instruction for the coverage counters."""
     if ins.op == isa.OP_MISC:
-        return ["pull", "push", "mov", "peek", "flag"][ins.arg >> 4]
+        return ["pull", "push", "mov", "peek", "flag", "crc"][ins.arg >> 4]
     if ins.op == isa.OP_PIN:
         return "pin " + isa.PIN_ACTIONS[ins.arg >> 6]
-    return ["jmp", "wait", "in", "out", "pin", "set"][ins.op]
+    if ins.op == isa.OP_IN and ins.arg & isa.IN_TIMEOUT:
+        return "in timeout"
+    return ["jmp", "wait", "in", "out", "pin", "set", "misc", "watch"][ins.op]
 
 
 def placement(label: str, size: int) -> tuple[int, int]:
@@ -289,7 +291,7 @@ class Lockstep:
             core = self.engine_dut[e]
             if chip.running[e]:
                 eng = core.u_engine
-                for name in ("pc", "x", "y", "isr", "osr", "delay"):
+                for name in ("pc", "x", "y", "isr", "osr", "delay", "crc", "timed_out"):
                     expected[f"{name}[{e}]"] = getattr(emu, name)
                     signals[f"{name}[{e}]"] = getattr(eng, name)
             if chip.running[e] or e == self.engine:
@@ -321,6 +323,10 @@ class Lockstep:
             cover[name + " stalled"] += 1
         if name == "wait" and emu._escaped:
             cover["wait escaped"] += 1
+        if name == "watch" and emu.watch_ticks == 0:  # it has ended
+            cover["watch gave up" if emu.timed_out else "watch saw a change"] += 1
+        if name == "crc":
+            cover["crc ones" if ins.arg & isa.CRC_ONES else "crc zero"] += 1
         if ins.op == isa.OP_JMP:
             cond = "pin" if ins.cond & isa.COND_PIN else isa.CONDS[ins.cond]
             fall_through = emu.start if pc_before == emu.last else pc_before + 1
@@ -544,12 +550,12 @@ async def test_swd(dut, clkdiv):
 
 
 @cocotb.test()
-@cocotb.parametrize(clkdiv=[None, 1])
+@cocotb.parametrize(clkdiv=[None, 2])  # its own is 1
 async def test_usb_host(dut, clkdiv):
     start_clock(dut)
     ls = Lockstep(dut, load("usb_host.s", clkdiv), label="usb_host")
     await ls.reset_and_load()
-    device = UsbDevice(tick_ns=1000 / 24, rate=0.99, jitter_ns=40, reports=[b"\x00\x00\x04\x00\x00\x00\x00\x00"])
+    device = UsbDevice(tick_ns=1000 / 48, rate=0.99, jitter_ns=40, reports=[b"\x00\x00\x04\x00\x00\x00\x00\x00"])
 
     async def tick(clear_flags: int = 0) -> None:
         dp, dm = device.lines()
@@ -583,12 +589,13 @@ async def test_usb_host(dut, clkdiv):
 # Everything the random programs must have exercised for the test to count.
 REQUIRED = (
     ["jmp", "wait", "in", "out", "set", "pull", "push", "mov", "peek", "flag", "wait escaped"]
+    + ["watch", "watch saw a change", "watch gave up", "in timeout", "crc zero", "crc ones"]
     + ["pin " + action for action in isa.PIN_ACTIONS]
     + [name + " stalled" for name in STALLERS]
     + ["jmp always taken"]
     + [
         f"jmp {cond} {way}"
-        for cond in ("xz", "xdec", "yz", "ydec", "osr", "xney", "empty", "pin")
+        for cond in ("xz", "xdec", "yz", "ydec", "osr", "xney", "empty", "timeout", "crcok", "pin")
         for way in ("taken", "not taken")
     ]
     + ["side low", "side high", "side low while stalled", "side high while stalled", "open-drain write"]
@@ -602,16 +609,18 @@ def random_program(rng: random.Random) -> Program:
     words = []
     for _ in range(size):
         op = rng.choices(
-            [isa.OP_JMP, isa.OP_WAIT, isa.OP_IN, isa.OP_OUT, isa.OP_PIN, isa.OP_SET, isa.OP_MISC],
-            weights=[3, 1, 2, 2, 2, 2, 4],
+            [isa.OP_JMP, isa.OP_WAIT, isa.OP_IN, isa.OP_OUT, isa.OP_PIN, isa.OP_SET, isa.OP_MISC, isa.OP_WATCH],
+            weights=[4, 1, 2, 2, 2, 2, 4, 1],
         )[0]
         if op == isa.OP_JMP:
             cond = rng.choice(list(range(len(isa.CONDS))) + [isa.COND_PIN | rng.randrange(16)] * 2)
             ins = Instr(op, rng.randrange(size), cond=cond)
         else:
             arg = rng.randrange(256)
+            if op == isa.OP_SET and rng.random() < 0.5:  # small counts, so that loops run out
+                arg = (arg & 0x80) | rng.randrange(3)
             if op == isa.OP_MISC:
-                sub = rng.choice([isa.MISC_PULL, isa.MISC_PUSH, isa.MISC_MOV, isa.MISC_PEEK, isa.MISC_FLAG])
+                sub = rng.choice([isa.MISC_PULL, isa.MISC_PUSH, isa.MISC_MOV, isa.MISC_PEEK, isa.MISC_FLAG, isa.MISC_CRC])
                 arg = (sub << 4) | rng.randrange(16)
             ins = Instr(op, arg, delay=rng.choice([0, 0, 0, 1, 2, 7]), side=rng.randrange(3))
         words.append(isa.encode(ins))
@@ -623,6 +632,9 @@ def random_program(rng: random.Random) -> Program:
         side_pin=rng.randrange(16),
         escape_pin=rng.randrange(16),
         escape_addr=rng.randrange(size),
+        timeout=256 if rng.random() < 0.05 else rng.choice([1, 2, 3, 5, 8, 13]),  # 256 is written as 0
+        crc_poly=rng.choice([0xA001, 0x14, 0x8C, 0x4CD1, rng.randrange(1, 0x10000)]),
+        crc_check=rng.choice([0, 0, 0xFFFF, rng.randrange(0x10000)]),
     )
 
 
@@ -701,6 +713,28 @@ async def test_engine_started_just_after_a_write(dut):
         assert ls.emu.x == value, ls._where("the model did not start with the first word")
         for _ in range(8):
             await ls.clock()
+
+
+@cocotb.test()
+async def test_watch_timeouts(dut):
+    """WATCH at its longest timeout, 256 (written as 0), and next to it and at the shortest.
+
+    The random programs' pins change too often for a long watch to give up.
+    Each watch gives up twice on a still pin, then the pin changes.
+    """
+    start_clock(dut)
+    for timeout in (256, 255, 1):
+        prog = assemble(f".timeout {timeout}\ntop: watch ui0\nin timeout\npush\njmp top")
+        ls = Lockstep(dut, prog, label=f"watch, timeout {timeout}")
+        await ls.reset_and_load()
+        for _ in range(2 * (timeout + 3)):
+            await ls.tick()
+        assert list(ls.received) == [0x80, 0xC0], ls._where("two watches should have given up")
+        await ls.tick()  # the third watch's first tick: the pin is still low
+        for _ in range(6):
+            await ls.tick(ui=1)
+        # A watch of one tick gives up on the tick it takes the level, so it cannot see a change.
+        assert ls.received[2] == (0xE0 if timeout == 1 else 0x60), ls._where("the third watch")
 
 
 # --- receive-side firmware ---------------------------------------------------

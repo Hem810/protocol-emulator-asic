@@ -393,3 +393,165 @@ def test_defines_given_to_the_assembler_replace_the_programs_own():
         assemble(source, {"EGDE": "low"})
     with pytest.raises(AsmError, match="expected a level"):
         assemble(source, {"EDGE": "2"})
+
+
+# --- v4: WATCH, `in timeout` and the CRC unit -----------------------------
+
+WATCH = """
+.timeout {timeout}
+        watch ui0
+        jmp timeout, gave_up
+        pin high, uo0       ; saw a change
+halt:   jmp halt
+gave_up: pin high, uo1
+        jmp halt
+"""
+
+
+def watch_emu(timeout: int) -> Emu:
+    return Emu(assemble(WATCH.format(timeout=timeout)))
+
+
+@pytest.mark.parametrize("timeout", [1, 2, 5, 21, 256])
+def test_watch_gives_up_on_its_timeout_tick(timeout):
+    emu = watch_emu(timeout)
+    emu.run(timeout - 1)
+    assert emu.pc == 0, "still watching"
+    emu.run(1)
+    assert emu.pc == 1 and emu.timed_out
+    emu.run(2)
+    assert emu.uo_out == 0b10
+
+
+def test_watch_ends_on_the_tick_its_pin_changes():
+    emu = watch_emu(10)
+    emu.run(3)
+    emu.ui_in = 1
+    emu.run(1)  # the fourth tick sees it
+    assert emu.pc == 1 and not emu.timed_out
+    emu.run(2)
+    assert emu.uo_out == 0b01
+
+
+def test_watch_takes_the_level_on_its_first_tick_as_the_one_to_leave():
+    emu = watch_emu(10)
+    emu.ui_in = 1  # already high when the watch starts: not a change
+    emu.run(9)
+    assert emu.pc == 0
+    emu.ui_in = 0
+    emu.run(1)  # the tenth tick: a change on the tick it would give up still counts
+    assert emu.pc == 1 and not emu.timed_out
+
+
+def test_watch_takes_its_delay_after_it_ends():
+    emu = Emu(assemble(".timeout 3\nwatch ui0 [2]\npin high, uo0\nhalt: jmp halt"))
+    emu.run(5)
+    assert emu.uo_out == 0  # 3 ticks of watching, then 2 of delay
+    emu.run(1)
+    assert emu.uo_out == 1
+
+
+def test_in_timeout_shifts_the_timed_out_bit():
+    source = ".timeout 2\n.order msb\nwatch ui0\nin timeout\nwatch ui0\nin timeout\nhalt: jmp halt"
+    emu = Emu(assemble(source))
+    emu.run(3)  # gave up
+    emu.run(1)
+    emu.ui_in = 1
+    emu.run(2)  # saw a change
+    assert emu.isr == 0b10
+
+
+def crc_reference(data: bytes, poly: int, init: int, msb_first: bool = False) -> int:
+    crc = init
+    for byte in data:
+        for i in range(7, -1, -1) if msb_first else range(8):
+            crc = isa.crc_step(crc, poly, (byte >> i) & 1)
+    return crc
+
+
+def test_crc_settings_match_the_standard_check_values():
+    # Each CRC's catalogue check value: the CRC of the ASCII digits 1 to 9.
+    data = b"123456789"
+    assert crc_reference(data, 0xA001, isa.crc_ones(0xA001)) ^ 0xFFFF == 0xB4C8  # USB CRC16
+    assert crc_reference(data, 0x14, isa.crc_ones(0x14)) ^ 0x1F == 0x19  # USB CRC5
+    assert crc_reference(data, 0x8C, 0) == 0xA1  # 1-Wire CRC8
+    can = crc_reference(data, 0x4CD1, 0, msb_first=True)
+    assert int(f"{can:015b}"[::-1], 2) == 0x059E  # CAN CRC15, MSB first: the register holds it reversed
+
+
+def test_a_crc_with_polynomial_1_is_parity():
+    # x + 1: the register is one bit, flipped by every 1 that goes in.
+    source = ".crc 1, 0\ncrc zero\n" + "in ui0\n" * 9 + "jmp crcok, even\nhalt: jmp halt\neven: pin high, uo0\njmp halt"
+    for value in (0x000, 0x001, 0x155, 0x1FF, 0x0F0, 0x123):
+        emu = Emu(assemble(source))
+        emu.run(1)
+        for i in range(9):
+            emu.ui_in = (value >> i) & 1
+            emu.run(1)
+        emu.run(3)
+        assert emu.crc == bin(value).count("1") % 2
+        assert emu.uo_out == (1 - emu.crc)
+
+
+def test_crc_ones_is_as_wide_as_the_polynomial():
+    assert [isa.crc_ones(p) for p in (0xA001, 0x14, 0x8C, 0x4CD1, 1)] == [0xFFFF, 0x1F, 0xFF, 0x7FFF, 1]
+
+
+def test_in_feeds_the_crc_and_crcok_checks_it():
+    # A USB data packet's payload and CRC, received LSB first from all ones,
+    # leave 0xB001 in the register; one bit wrong does not.
+    payload = bytes([0x80, 0x06, 0x00, 0x01])
+    crc = crc_reference(payload, 0xA001, 0xFFFF) ^ 0xFFFF
+    packet = payload + crc.to_bytes(2, "little")
+    bits = [(byte >> i) & 1 for byte in packet for i in range(8)]
+    source = ".crc 0xA001, 0xB001\ncrc zero\ncrc ones\n" + "in ui0\n" * len(bits)
+    source += "jmp crcok, good\nhalt: jmp halt\ngood: pin high, uo0\njmp halt"
+    for flip in (None, 5, len(bits) - 1):
+        emu = Emu(assemble(source))
+        emu.run(2)
+        assert emu.crc == 0xFFFF
+        for i, bit in enumerate(bits):
+            emu.ui_in = bit ^ (i == flip)
+            emu.run(1)
+        emu.run(3)
+        assert (emu.crc == 0xB001) == (flip is None)
+        assert emu.uo_out == (1 if flip is None else 0)
+
+
+def test_in_timeout_feeds_the_crc_too():
+    emu = Emu(assemble(".timeout 1\n.crc 0x8C, 0\nwatch ui0\nin timeout\nhalt: jmp halt"))
+    emu.run(2)
+    assert emu.crc == isa.crc_step(0, 0x8C, 1)
+
+
+def test_assemble_v4_fields():
+    prog = assemble(".timeout 21\n.crc 0xA001, 0xB001\ntop: watch uio0 [3]\nin timeout\ncrc zero\ncrc ones\njmp timeout, top\njmp crcok, top")
+    assert (prog.timeout, prog.crc_poly, prog.crc_check) == (21, 0xA001, 0xB001)
+    assert [isa.decode(w) for w in prog.words] == [
+        Instr(isa.OP_WATCH, 8, delay=3),
+        Instr(isa.OP_IN, isa.IN_TIMEOUT),
+        Instr(isa.OP_MISC, isa.MISC_CRC << 4),
+        Instr(isa.OP_MISC, (isa.MISC_CRC << 4) | isa.CRC_ONES),
+        Instr(isa.OP_JMP, 0, cond=8),
+        Instr(isa.OP_JMP, 0, cond=9),
+    ]
+    defaults = assemble("pull")
+    assert (defaults.timeout, defaults.crc_poly, defaults.crc_check) == (256, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        ".timeout 0",
+        ".timeout 257",
+        ".crc 0, 0",
+        ".crc 0x10000, 0",
+        ".crc 0x14, 0x20",  # a check value wider than the polynomial
+        "crc both",
+        "watch uo0",  # an output
+        "watch",
+    ],
+)
+def test_assemble_v4_errors(source):
+    with pytest.raises(AsmError):
+        assemble(source)

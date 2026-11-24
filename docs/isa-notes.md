@@ -1,4 +1,4 @@
-# Instruction set notes: from v0 to v3
+# Instruction set notes: from v0 to v4
 
 The instruction set is being designed by writing real protocols against the emulator and fixing
 what gets in the way. Each round leaves the instruction set alone while the programs are
@@ -10,9 +10,11 @@ written, so the gaps show, and then fixes what was found:
   were then written for v1.
 - **v2** answers what those found. It was then frozen, and six more protocols were written
   against it unchanged, to show what it can do without new hardware (see "v2, frozen" below).
-- **v3** (`sw/pemu/isa.py`) spends the area v2 left unused on what those protocols ran short
-  of: it runs the v2 instructions on four engines that share 256 instructions of program
-  memory and the pins (see "v3: four engines" below).
+- **v3** spends the area v2 left unused on what those protocols ran short of: it runs the v2
+  instructions on four engines that share 256 instructions of program memory and the pins
+  (see "v3: four engines" below). A low-speed USB host was then written for v3 unchanged.
+- **v4** (`sw/pemu/isa.py`) answers what USB found: a timed wait for a change, the bit it
+  found, and a CRC unit (see "v4: what USB asked for" below).
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -500,6 +502,75 @@ device has its ACK, so a packet damaged on the wire is lost rather than sent aga
 shows that. A CRC step (a bit into a CRC register, with the polynomial as a setting) would fix
 it, and would also give 1-Wire its CRC8.
 
+## v4: what USB asked for
+
+The USB host on v3 left two findings: most of its 145 instructions were clock recovery, and it
+could not check a CRC before acknowledging a packet. v4 adds three things for them, and nothing
+else; every v3 program runs on v4 unchanged.
+
+| | USB host on v3 | USB host on v4 |
+| --- | --- | --- |
+| Instructions | 145 (five blocks) | 125 (four blocks) |
+| ...of which the receiver | 86 | 55 |
+| Receive loop | two copies (line at J, line at K), 9 polls each | one loop for both |
+| Ticks a bit | 16 | 32 (at no cost in instructions) |
+| Jitter on each transition it decodes through (device clock 1.5% slow / exact / 1.5% fast) | 80 / 80 / 90 ns | 100 / 100 / 80 ns |
+| A data packet with a bad CRC | acknowledged, so lost | not acknowledged, so the device sends it again |
+
+### A. `watch PIN`: a timed wait for a change
+
+*Problem:* the v3 receiver watched for an edge with a `jmp pin` on every tick of a nine-tick
+window, unrolled, and needed a copy of the loop for each line state, because a poll tests for
+a level.
+
+*Change:* `watch PIN` (the free opcode 7) waits for the pin to differ from the level it had on
+the watch's first tick, and gives up on its `TIMEOUT`-th tick (a program setting, 1-256).
+`jmp timeout` says which happened. It waits for a change, not a level, so the same
+instruction serves J and K. A WAIT with a timeout was the first idea; it would still have
+needed a copy of the loop per level, and its own timer per WAIT, so a separate instruction
+with one per-engine count won.
+
+*How the timeout is spent:* the watch starts 10 ticks before the next expected bit boundary
+and gives up 10 ticks after it, so the window is 21 ticks. What a watch cannot see is a change
+that came before it started, so the work between watches has to fit before the window opens;
+at 32 ticks a bit it does with room to spare, and since a watch costs one instruction however
+long it waits, finer ticks cost nothing.
+
+### B. `in timeout`: the bit the watch found
+
+*Problem:* with one loop for both line states the program no longer knows which line is low,
+so it cannot `in` a pin to shift a 0 or a 1 (v3 shifted D- or D+, whichever it knew to be at
+the right level).
+
+*Change:* `in timeout` shifts in the timed-out bit: 1 if the last watch gave up (no change: a
+1 in NRZI), 0 if it saw a change (a 0). NRZI decoding is then `watch` and `in timeout`.
+
+### C. A CRC unit
+
+*Problem:* there is no XOR, so no CRC on the chip; the host could check one only after the
+handshake was due.
+
+*Change:* every bit `in` shifts also goes into a 16-bit CRC register: `crc = (crc >> 1) ^ (poly
+if the bit differs from crc bit 0)`. That is the LSB-first form, with the polynomial a setting
+(reflected and right-aligned), so it does any CRC up to 16 bits: USB's CRC16 (`0xA001`) and
+CRC5 (`0x14`), 1-Wire's CRC8 (`0x8C`), and CAN's MSB-first CRC15 with its polynomial
+bit-reversed (`0x4CD1`). `crc zero` and `crc ones` clear it (`ones` only as wide as the
+polynomial), and `jmp crcok` compares it with a check value, the second setting: after a USB
+packet and its CRC have gone in from all ones, a good packet leaves `0xB001`.
+
+The USB host clears the CRC to all ones once the PID is in, found with a marker bit in the
+OSR as before, and at the EOP `jmp crcok` decides whether to answer. A handshake from the
+device leaves the CRC untouched, so it fails the check too, and the old byte-count test for
+"was it data" is gone.
+
+### What v4 costs
+
+- Five more settings per engine (polynomial, check value, timeout), which fill registers 11 to
+  15, so loading a program writes 13 setting bytes instead of 8.
+- Per engine: the CRC register, the timed-out bit and the watch's level and tick count, about
+  65 flip-flops with the settings. Yosys puts the chip at about 18,800 generic cells, against
+  18,000 for v3; the longest path is unchanged. It has not been through the flow yet.
+
 ## Still open
 
 - About 40% of the 8x4 area is left. Latches instead of flip-flops for program memory would
@@ -511,9 +582,9 @@ it, and would also give 1-Wire its CRC8.
   over the limit at worst.
 - Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
   did not.
-- Opcode 7 and most of the `misc` sub-opcodes are free. Candidates, both from USB: a CRC step,
-  so the chip can check a packet before acknowledging it, and help with clock recovery (a
-  timed wait, or a jump on a pin change), which is most of the USB host's 145 instructions.
+- No call and return, and no XOR beyond the CRC unit. The `misc` sub-opcodes 6-15 are free.
+- CAN would test v4 next: bit stuffing, resynchronising on edges, arbitration on an open-drain
+  line, and an MSB-first CRC15.
 
 ## Settled while writing the RTL
 

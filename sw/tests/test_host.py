@@ -30,14 +30,18 @@ def test_load_writes_the_program_where_it_sits_then_the_settings():
         escape_pin=11,
         escape_addr=0x41,
         origin=0x40,
+        timeout=17,
+        crc_poly=0xA001,
+        crc_check=0xB001,
     )
     words, settings = host.load(prog, engine=1)
     assert words == bytes([host.REG_PROG_ADDR, 0x40, 0x12, 0x34, 0xAB, 0xCD])
-    assert settings == bytes([0x20 | host.REG_CLKDIV_L, 0x02, 0x02, 0x1A, 0x0C, 0x0B, 0x41, 0x40, 0x41])
+    assert settings == bytes([0x20 | host.REG_CLKDIV_L, 0x02, 0x02, 0x1A, 0x0C, 0x0B, 0x41, 0x40, 0x41,
+                              0x01, 0xA0, 0x01, 0xB0, 17])
 
 
 def test_load_defaults():
-    assert host.load(Program([0x0000]))[1] == bytes([host.REG_CLKDIV_L] + [0] * 8)
+    assert host.load(Program([0x0000]))[1] == bytes([host.REG_CLKDIV_L] + [0] * 13)  # timeout 0 is 256
 
 
 @pytest.mark.parametrize("size", [0, PROG_SIZE + 1])

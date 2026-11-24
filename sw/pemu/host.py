@@ -28,6 +28,11 @@ Registers 0-15 belong to the engine named in the command byte:
      8  ESC_ADDR   escape address
      9  START      where the program starts, and where the pc wraps back to
     10  LAST       address of the program's last instruction
+    11  CRC_POLY_L the CRC polynomial (v4), low byte
+    12  CRC_POLY_H
+    13  CRC_CHECK_L  what `jmp crcok` compares the CRC with
+    14  CRC_CHECK_H
+    15  TIMEOUT    ticks a WATCH waits, 1-256 (0 means 256)
 
 Registers 16-31 belong to the chip; the engine bits are ignored:
 
@@ -40,7 +45,7 @@ Registers 16-31 belong to the chip; the engine bits are ignored:
     21  PROG_DATA  write only: instructions, high byte then low byte
     31  ID         read only: 0x53
 
-An engine's settings (CLKDIV_L to LAST) can only be written while it is
+An engine's settings (CLKDIV_L to TIMEOUT) can only be written while it is
 halted, and a PROG_DATA word only goes in if the engine that owns its block is
 halted. A write to a full TX FIFO is dropped; a read from an empty RX FIFO
 returns 0. Taking a block from a running engine is not checked: Layout below
@@ -73,7 +78,12 @@ from .isa import BLOCK_SIZE, NUM_BLOCKS, NUM_ENGINES, PROG_SIZE, Program, reloca
     REG_ESC_ADDR,
     REG_START,
     REG_LAST,
-) = range(11)
+    REG_CRC_POLY_L,
+    REG_CRC_POLY_H,
+    REG_CRC_CHECK_L,
+    REG_CRC_CHECK_H,
+    REG_TIMEOUT,
+) = range(16)
 REG_CTRL, REG_CLEAR, REG_BLOCKS_LO, REG_BLOCKS_HI, REG_PROG_ADDR, REG_PROG_DATA = range(16, 22)
 REG_ID = 31
 ENGINE_REGS = 16  # registers below this belong to an engine
@@ -153,7 +163,7 @@ def parse_summary(byte: int) -> Summary:
 
 
 def settings(prog: Program) -> list[int]:
-    """The setting registers for a program, from REG_CLKDIV_L to REG_LAST."""
+    """The setting registers for a program, from REG_CLKDIV_L to REG_TIMEOUT."""
     div = prog.clkdiv - 1
     return [
         div & 0xFF,
@@ -164,6 +174,11 @@ def settings(prog: Program) -> list[int]:
         prog.escape_addr,
         prog.origin,
         prog.last,
+        prog.crc_poly & 0xFF,
+        prog.crc_poly >> 8,
+        prog.crc_check & 0xFF,
+        prog.crc_check >> 8,
+        prog.timeout & 0xFF,
     ]
 
 

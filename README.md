@@ -18,13 +18,15 @@ verified.
   two engines talking to each other over the chip's own I2C pins. The previous version (one
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
-  utilisation of 8x4 tiles. This version passed it too: precheck, timing at 50 MHz, and all 28
-  end-to-end tests on the gate-level netlist, at 59.4% utilisation. See `docs/verification.md`.
+  utilisation of 8x4 tiles. Four engines on instruction set v3 passed it too: precheck, timing
+  at 50 MHz, and all 29 end-to-end tests on the gate-level netlist, at 59.4% utilisation.
+  Instruction set v4 (a CRC unit and a timed wait for a change) has not been through the flow
+  yet. See `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
   FIFOs, the program memory and the SPI interface are also proved formally against reference
   models, for every input sequence (`formal/run.py`).
-- **Software model (`sw/pemu/`)**: instruction set v3 (see `sw/pemu/isa.py`), an assembler, a
+- **Software model (`sw/pemu/`)**: instruction set v4 (see `sw/pemu/isa.py`), an assembler, a
   tick-accurate emulator of one engine and a model of the whole chip (`chip.py`) that takes
   the same SPI bytes as the real one. Iterate on the architecture here first; the model is the
   golden model for the RTL.
@@ -34,11 +36,12 @@ verified.
   scans of any length, daisy chains), a WS2812 LED driver, a 1-Wire controller (with ROM
   search), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
   driver) and a low-speed USB host (it enumerates a device and reads a keyboard; the chip
-  recovers the clock and answers the handshake, the host side does the rest). Each is tested
+  recovers the clock, checks the CRC and answers the handshake, the host side does the rest). Each is tested
   against a bus model or against its counterpart, all twelve run on
   the chip, and they run side by side on the four engines. SPI modes 1-3 and everything from
-  JTAG on were written after the instruction set was frozen and needed no change to it, and
-  neither did running them four at a time.
+  JTAG to SWD were written after the instruction set was frozen and needed no change to it, and
+  neither did running them four at a time. The USB host was the first to ask for more: v4 is
+  what it asked for, and it runs every earlier program unchanged.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
 

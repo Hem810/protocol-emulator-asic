@@ -1,4 +1,4 @@
-"""Assembler for ISA v2. See isa.py for the instruction set.
+"""Assembler for ISA v4. See isa.py for the instruction set.
 
 Syntax
     label:                      ; comments start with ';'
@@ -8,14 +8,19 @@ Syntax
     .opendrain PIN [PIN ...]    ; uio pins where writing 1 releases the pin
     .side PIN                   ; output pin driven by `side low|high`
     .escape PIN, label          ; input pin and address used by `wait ... escape`
+    .timeout N                  ; ticks a watch waits, 1-256
+    .crc POLY, CHECK            ; CRC polynomial (reflected) and check value
 
-    jmp [cond,] label           ; cond: always xz xdec yz ydec osr xney empty
+    jmp [cond,] label           ; cond: always xz xdec yz ydec osr xney empty timeout crcok
     jmp pin PIN, label          ; jump if the input pin is high
     wait 0|1|low|high, PIN
     wait 0|1|low|high, PIN escape low|high
                                 ; give up and jump to the escape address if the
                                 ; escape pin is at that level
     in PIN
+    in timeout                  ; 1 if the last watch gave up, 0 if it saw a change
+    watch PIN                   ; wait for the pin to change, for at most .timeout ticks
+    crc zero|ones               ; clear the CRC register
     out PIN
     pull
     peek                        ; like pull, but the byte stays in the fifo
@@ -45,7 +50,7 @@ import sys
 from . import isa
 from .isa import Instr, Program
 
-MNEMONICS = {"jmp", "wait", "in", "out", "pin", "set", "mov", "pull", "peek", "push", "flag"}
+MNEMONICS = {"jmp", "wait", "watch", "in", "out", "pin", "set", "mov", "pull", "peek", "push", "flag", "crc"}
 MISC = {"pull": isa.MISC_PULL, "peek": isa.MISC_PEEK, "push": isa.MISC_PUSH}
 
 
@@ -127,6 +132,17 @@ def _directive(text: str, defines: dict, settings: dict, overrides: dict) -> Non
         pin, label = _operands(name, ops, 2)
         settings["escape_pin"] = _pin(pin, defines, "in")
         settings["escape_label"] = label
+    elif name == ".timeout":
+        settings["timeout"] = _num(_operands(name, ops, 1)[0], defines)
+        if not 1 <= settings["timeout"] <= isa.MAX_TIMEOUT:
+            raise AsmError(f".timeout must be 1-{isa.MAX_TIMEOUT}")
+    elif name == ".crc":
+        poly, check = (_num(op, defines) for op in _operands(name, ops, 2))
+        if not (0 < poly <= 0xFFFF and 0 <= check <= 0xFFFF):
+            raise AsmError(".crc takes a 16-bit polynomial (not 0) and a 16-bit check value")
+        if check & ~isa.crc_ones(poly):
+            raise AsmError(f".crc check value {check:#x} is wider than the polynomial: `jmp crcok` could never jump")
+        settings["crc_poly"], settings["crc_check"] = poly, check
     else:
         raise AsmError(f"unknown directive '{name}'")
 
@@ -162,7 +178,13 @@ def _encode(mnemonic: str, ops: list[str], delay: int, side: int, escape: int, l
         if escape:
             arg |= isa.WAIT_ESCAPE | (isa.WAIT_ESCAPE_HIGH if escape == 2 else 0)
     elif mnemonic == "in":
-        op, arg = isa.OP_IN, _pin(_operands(mnemonic, ops, 1)[0], defines, "in")
+        source = _operands(mnemonic, ops, 1)[0]
+        op, arg = isa.OP_IN, isa.IN_TIMEOUT if source.lower() == "timeout" else _pin(source, defines, "in")
+    elif mnemonic == "watch":
+        op, arg = isa.OP_WATCH, _pin(_operands(mnemonic, ops, 1)[0], defines, "in")
+    elif mnemonic == "crc":
+        kind = _lookup(_operands(mnemonic, ops, 1)[0].lower(), ["zero", "ones"], "crc clear")
+        op, arg = isa.OP_MISC, (isa.MISC_CRC << 4) | kind
     elif mnemonic == "out":
         op, arg = isa.OP_OUT, _pin(_operands(mnemonic, ops, 1)[0], defines, "out")
     elif mnemonic == "pin":
@@ -204,6 +226,9 @@ def assemble(source: str, defines: dict | None = None) -> Program:
         "side_pin": None,
         "escape_pin": None,
         "escape_label": None,
+        "timeout": isa.MAX_TIMEOUT,
+        "crc_poly": 0,
+        "crc_check": 0,
         "defined": set(),  # names the source .defines
     }
 
@@ -276,6 +301,9 @@ def assemble(source: str, defines: dict | None = None) -> Program:
         side_pin=settings["side_pin"],
         escape_pin=settings["escape_pin"],
         escape_addr=escape_addr,
+        timeout=settings["timeout"],
+        crc_poly=settings["crc_poly"],
+        crc_check=settings["crc_check"],
     )
 
 

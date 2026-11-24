@@ -15,6 +15,10 @@ built for pin work:
 - drive one chosen pin (usually the clock) as a side effect of any other instruction
 - treat chosen pins as open drain, for buses such as I2C
 - raise one of four flags to tell the host that something happened
+- wait a set number of ticks for a pin to change, and shift in whether it did: clock
+  recovery for self-clocked lines such as USB
+- run a CRC of up to 16 bits, with any polynomial, over the bits shifted in, and branch on
+  whether it checks out
 
 Every instruction takes a known number of ticks, and a tick is a programmable number of clocks
 (1 to 65536) for each engine, so the timing of a program is exact. Engines started together
@@ -76,6 +80,9 @@ Registers 0 to 15 belong to the engine named in the command byte:
 | 8 | `ESC_ADDR` | Where such a wait jumps to |
 | 9 | `START` | Address of the program's first instruction; the program counter wraps back to it |
 | 10 | `LAST` | Address of the program's last instruction |
+| 11, 12 | `CRC_POLY` | The CRC polynomial, reflected and right-aligned (USB CRC16: `0xA001`); low byte first |
+| 13, 14 | `CRC_CHECK` | What a good CRC leaves in the register (USB CRC16: `0xB001`); low byte first |
+| 15 | `TIMEOUT` | Ticks a `watch` waits for a change, 1 to 255; 0 means 256 |
 
 Registers 16 to 31 belong to the chip, whatever the engine bits say:
 
@@ -88,7 +95,7 @@ Registers 16 to 31 belong to the chip, whatever the engine bits say:
 | 21 | `PROG_DATA` | Write only. Instructions, high byte then low byte |
 | 31 | `ID` | Read only: `0x53` |
 
-An engine's settings (registers 3 to 10) can only be written while it is halted, and an
+An engine's settings (registers 3 to 15) can only be written while it is halted, and an
 instruction is only written into a block whose engine is halted, so one engine can be loaded
 while the others run. An engine runs only from its own blocks; the host keeps track of which
 blocks are in use (`host.Layout` in `sw/pemu/host.py`). A write to a full FIFO is dropped and a
@@ -103,8 +110,9 @@ without touching `BLOCKS`.
 1. Check the link: send `0x9F 0x00`. The second byte back is `0x53`.
 2. Halt engine 0: send `0x10 0x10`. Empty its FIFOs and clear its flags: send `0x11 0x01`.
 3. Load a program: send `0x14 0x00` (`PROG_ADDR` 0) followed by the instructions, high byte
-   first. Then send `0x03` and the eight settings bytes (`CLKDIV` low and high, `PINCFG`,
-   `OPENDRAIN`, `ESC_PIN`, `ESC_ADDR`, `START` 0, `LAST`). `host.load()` in `sw/pemu/host.py`
+   first. Then send `0x03` and the thirteen settings bytes (`CLKDIV` low and high, `PINCFG`,
+   `OPENDRAIN`, `ESC_PIN`, `ESC_ADDR`, `START` 0, `LAST`, `CRC_POLY` low and high,
+   `CRC_CHECK` low and high, `TIMEOUT`). `host.load()` in `sw/pemu/host.py`
    builds exactly these bytes from an assembled program, and `host.Layout().load()` adds the
    halt, the clear and the blocks for any engine.
 4. Start it: send `0x10 0x11`.

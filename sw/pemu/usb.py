@@ -214,14 +214,16 @@ class UsbHost:
         tries = 0
         while True:
             reply = yield from self.transfer_in(addr, 0)
-            if reply is None:
+            if reply is None or reply[0] != toggle:
+                # A NAK, or our ACK was lost and the device sent the last packet
+                # again. Either way nothing new came, so count it.
                 tries += 1
                 if tries > self.retries:
-                    raise UsbError(f"device {addr} kept NAKing a control read")
+                    what = "NAKing" if reply is None else "sending the same packet in"
+                    raise UsbError(f"device {addr} kept {what} a control read")
                 continue
+            tries = 0
             pid, payload = reply
-            if pid != toggle:
-                continue  # our ACK was lost and the device sent the last packet again
             received += payload
             toggle ^= DATA0 ^ DATA1
             if len(payload) < MAX_PACKET or len(received) >= length:

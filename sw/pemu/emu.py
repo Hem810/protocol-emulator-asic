@@ -56,6 +56,10 @@ class Emu:
         self.ticks = 0
         self.flags_set = 0  # flags set on the latest tick
         self._escaped = False
+        self.crc = 0
+        self.timed_out = False  # the last WATCH gave up
+        self.watch_ticks = 0  # ticks the WATCH under way has run, 0 if none is
+        self.watch_level = 0  # its pin's level on its first tick
 
     # --- host side -------------------------------------------------------
 
@@ -156,6 +160,18 @@ class Emu:
 
         if ins.op == isa.OP_JMP:
             return ins.arg if self._condition(ins.cond) else next_pc
+        if ins.op == isa.OP_WATCH:
+            level = self.read_pin(pin)
+            self.watch_ticks += 1
+            if self.watch_ticks == 1:
+                self.watch_level = level
+            elif level != self.watch_level:
+                self.timed_out, self.watch_ticks = False, 0
+                return next_pc
+            if self.watch_ticks == self.prog.timeout:
+                self.timed_out, self.watch_ticks = True, 0
+                return next_pc
+            return None
         if ins.op == isa.OP_WAIT:
             if self.read_pin(pin) != ins.arg >> 7:
                 if not ins.arg & isa.WAIT_ESCAPE:
@@ -167,7 +183,9 @@ class Emu:
                 self._escaped = True
                 return self.prog.escape_addr
         elif ins.op == isa.OP_IN:
-            self._shift_in(self.read_pin(pin))
+            bit = int(self.timed_out) if ins.arg & isa.IN_TIMEOUT else self.read_pin(pin)
+            self._shift_in(bit)
+            self.crc = isa.crc_step(self.crc, self.prog.crc_poly, bit)
         elif ins.op == isa.OP_OUT:
             self.write_pin(pin, self._shift_out())
         elif ins.op == isa.OP_PIN:
@@ -200,6 +218,8 @@ class Emu:
                 self.rx_fifo.append(self.isr)
             elif sub == isa.MISC_MOV:
                 setattr(self, isa.REGS[(ins.arg >> 2) & 3], getattr(self, isa.REGS[ins.arg & 3]))
+            elif sub == isa.MISC_CRC:
+                self.crc = isa.crc_ones(self.prog.crc_poly) if ins.arg & isa.CRC_ONES else 0
             else:
                 raise ValueError(f"reserved misc instruction {sub} at pc={self.pc}")
         else:
@@ -220,6 +240,10 @@ class Emu:
             return self.x != self.y
         if name == "empty":
             return not self.tx_fifo
+        if name == "timeout":
+            return self.timed_out
+        if name == "crcok":
+            return self.crc == self.prog.crc_check
         reg = name[0]  # xz, xdec, yz, ydec
         value = getattr(self, reg)
         if name.endswith("dec"):

@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RTL = [
     ("pemu_engine.v", "cfg_msb_first ? osr[7] : osr[0]", "cfg_msb_first ? osr[0] : osr[7]",
      "OUT takes the wrong end of the OSR"),
-    ("pemu_engine.v", "{isr[6:0], in_bit} : {in_bit, isr[7:1]}", "{in_bit, isr[7:1]} : {in_bit, isr[7:1]}",
+    ("pemu_engine.v", "{isr[6:0], in_src} : {in_src, isr[7:1]}", "{in_src, isr[7:1]} : {in_src, isr[7:1]}",
      "IN ignores the shift direction"),
     ("pemu_engine.v", "wire side_en = exec &&", "wire side_en = done &&",
      "side-set is skipped while stalled"),
@@ -117,6 +117,30 @@ RTL = [
      "an empty RX FIFO returns stale data"),
     ("pemu_core.v", "wire [3:0] flags_clear = (wr && reg_addr == REG_FLAGS) ? wdata[3:0] : 4'd0;",
      "wire [3:0] flags_clear = 4'd0;", "flags cannot be cleared"),
+    # --- v4: WATCH, `in timeout` and the CRC
+    ("pemu_engine.v", "wire       watch_seen = watching && (in_bit != watch_level);",
+     "wire       watch_seen = (in_bit != watch_level);", "a watch can end on its first tick"),
+    ("pemu_engine.v", "wire [7:0] watch_tick = watching ? watch_cnt + 8'd1 : 8'd1;",
+     "wire [7:0] watch_tick = watching ? watch_cnt + 8'd1 : 8'd0;", "a watch waits a tick too long"),
+    ("pemu_engine.v", "timed_out <= watch_end;", "timed_out <= 1'b0;", "a watch never says it gave up"),
+    ("pemu_engine.v", "(watch_tick == cfg_timeout);", "(watch_tick == cfg_timeout) && (cfg_timeout != 8'd0);",
+     "a timeout of 0 never gives up, not after 256 ticks"),
+    # (Taking the level on every tick, not just the first, is the same thing:
+    # any change ends the watch, so the level cannot move before it ends.)
+    ("pemu_engine.v", "if (!watching) watch_level <= in_bit;", "if (!watching) watch_level <= 1'b0;",
+     "a watch always waits for its pin to go high"),
+    ("pemu_engine.v", "wire       in_src      = arg[4] ? timed_out : in_bit;", "wire       in_src      = in_bit;",
+     "`in timeout` shifts the pin"),
+    ("pemu_engine.v", "            crc <= crc_next;\n", "", "IN does not feed the CRC"),
+    ("pemu_engine.v", "{1'b0, crc[15:1]} ^ ((crc[0] ^ in_src)", "{1'b0, crc[15:1]} ^ ((crc[15] ^ in_src)",
+     "the CRC feeds back from the wrong end"),
+    ("pemu_engine.v", "if (is_crc) crc <= arg[0] ? crc_ones : 16'd0;", "if (is_crc) crc <= arg[0] ? 16'hFFFF : 16'd0;",
+     "`crc ones` ignores the polynomial's width"),
+    ("pemu_engine.v", "4'd9:    taken = (crc == cfg_crc_check);", "4'd9:    taken = (crc == 16'd0);",
+     "`jmp crcok` ignores the check value"),
+    ("pemu_core.v", "REG_TIMEOUT:     cfg_timeout <= wdata;", "REG_TIMEOUT:     ;", "the timeout is never set"),
+    ("pemu_core.v", "REG_CRC_CHECK_H: cfg_crc_check[15:8] <= wdata;", "REG_CRC_CHECK_H: ;",
+     "the check value's high byte is never set"),
 ]
 
 HOST = [
@@ -269,22 +293,24 @@ FIRMWARE = [
      "stuffs after seven 1s, not six"),
     ("usb_host.s", "        in DM                   ; ISR = 0x80", "        in DP                   ; ISR = 0x80",
      "a SYNC of eight 0s"),
-    ("usb_host.s", "        set x, 7          [5]   ; t9", "        set x, 7          [4]   ; t9",
+    ("usb_host.s", "        set x, 7          [7]   ; t9", "        set x, 7          [6]   ; t9",
      "the first bit of each byte is a tick short"),
-    ("usb_host.s", "        mov y, y          [7]   ; t26\n", "", "an EOP of one bit time"),
-    ("usb_host.s", "        mov y, y          [7]   ; reply's EOP", "        mov y, y          [1]   ; reply's EOP",
-     "answers the reply too soon"),
-    ("usb_host.s", "        set x, 127", "        set x, 40", "gives up on a reply after 5 bit times"),
-    ("usb_host.s", "tok:    jmp yz, kstuff", "tok:    set y, 6", "keeps the stuffed 0s it receives in K"),
-    ("usb_host.s", "toj:    jmp yz, jstuff", "toj:    set y, 6", "keeps the stuffed 0s it receives in J"),
-    ("usb_host.s", "        in DM                   ; e+3  a 0", "        in DP                   ; e+3  a 0",
-     "a change to K is read as a 1"),
-    ("usb_host.s", "nok2:   jmp pin DP, nok4", "nok2:   jmp nok4", "misses an EOP that starts from K"),
-    ("usb_host.s", "pollj:  jmp pin DP, tok         ; b-4  J: watch for K\n", "pollj:\n",
-     "the window in J is a tick short"),
-    ("usb_host.s", "        mov y, osr              ; 0 after a data packet", "        set y, 0                ; 0 after a data packet",
-     "acknowledges a NAK"),
-    ("usb_host.s", "recv:   set y, 4", "recv:   set y, 2", "takes a handshake for a data packet"),
+    ("usb_host.s", "        set x, 60               ; t35", "        set x, 30               ; t35",
+     "an EOP of one bit time"),
+    ("usb_host.s", "hsend:  set x, 30", "hsend:  set x, 2", "answers the reply too soon"),
+    ("usb_host.s", "        set x, 23               ; a gap", "        set x, 2                ; a gap",
+     "too short a gap between its own packets"),
+    ("usb_host.s", "        set x, 127              ; 128 tries", "        set x, 60               ; 128 tries",
+     "gives up on a reply after 8 bit times"),
+    ("usb_host.s", ".timeout 21 ", ".timeout 17 ", "a narrower receive window"),
+    ("usb_host.s", "        jmp yz, rstuff          ; d+2", "        mov y, y                ; d+2",
+     "keeps the stuffed 0s it receives"),
+    ("usb_host.s", "rok:    in timeout", "rok:    in DP     ", "takes the bit from D+, not from the watch"),
+    ("usb_host.s", "        jmp rend                ; c+2", "        jmp rok                 ; c+2", "misses the EOP"),
+    ("usb_host.s", "rone:   jmp ydec, rbody", "rone:   jmp rbody", "seven 1s in a row are not an error"),
+    ("usb_host.s", "recv:   set y, 2", "recv:   set y, 4", "starts the CRC a byte late"),
+    ("usb_host.s", "rpid:   crc ones", "rpid:   crc zero", "starts the CRC from 0, not all ones"),
+    ("usb_host.s", "        jmp crcok, rgood", "        jmp rgood", "acknowledges a packet with a bad CRC"),
     ("usb_host.s", "serr:   jmp pin DP, serr        ; with the rest of this one\n        jmp pin DM, serr\n        wait 1, DM\n", "",
      "does not wait for the end of a bad packet"),
     ("ps2_host.s", "rstop:  jmp osr, rbad", "rstop:  mov y, y", "parity not checked"),
@@ -347,7 +373,12 @@ def formal_proves() -> bool:
 
 
 def firmware_tests_pass() -> bool:
-    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests"], cwd=ROOT / "sw", capture_output=True)
+    # A mutant can leave a test waiting for ever; that counts as caught.
+    try:
+        result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "tests"], cwd=ROOT / "sw",
+                                capture_output=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False
     return result.returncode == 0
 
 

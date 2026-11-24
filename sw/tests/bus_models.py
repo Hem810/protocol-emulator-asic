@@ -975,10 +975,12 @@ class UsbDevice:
     J: D- high, D+ low. Times are in ns; `bit_ns` is the nominal bit time.
 
     Receiving, the device times the host's transitions with its own clock: each
-    interval between transitions must be within 0.04 bit of a whole number of
-    bits (the 25 ns the standard allows a host), and the last, up to the EOP,
-    within 0.15 bit. A transition counts from the moment the first line moves; an SE0 or
-    SE1 shorter than 0.3 bit is part of a transition, a longer SE0 is an EOP
+    interval between transitions must be within 0.0375 bit of a whole number of
+    bits (the 25 ns the standard allows a host), each two intervals in a row
+    within 0.021 bit (14 ns, its limit for paired transitions; one vendor
+    datasheet gives 10), and the last, up to the EOP, within 0.15 bit. A
+    transition counts from the moment the first line moves; an SE0 or SE1
+    shorter than 0.3 bit is part of a transition, a longer SE0 is an EOP
     (or, longer than 2.5 us, a bus reset). It checks the SYNC, bit stuffing,
     the PID, the CRCs, that a packet ends on a byte boundary, the host's EOP
     (an SE0 of 1.8 to 2.3 bits), and the gaps the host leaves: at least 2 bits
@@ -1119,10 +1121,13 @@ class UsbDevice:
         times = edges + [eop]
         for a, b in zip(times, times[1:]):
             n = round(self._bits(b - a))
-            limit = 0.15 if b == eop else 0.04
+            limit = 0.15 if b == eop else 0.0375
             assert n >= 1 and abs(self._bits(b - a) - n) <= limit, \
                 f"{a:.0f} ns: {self._bits(b - a):.3f} bits between transitions"
             bits += [0] + [1] * (n - 1)
+        for a, c in zip(edges, edges[2:]):  # paired transitions
+            n = round(self._bits(c - a))
+            assert abs(self._bits(c - a) - n) <= 0.021, f"{a:.0f} ns: {self._bits(c - a):.3f} bits over two transitions"
         unstuffed, ones, i = [], 0, 0
         while i < len(bits):
             unstuffed.append(bits[i])

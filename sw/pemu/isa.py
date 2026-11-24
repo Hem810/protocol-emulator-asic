@@ -1,10 +1,11 @@
-"""Instruction set v3.
+"""Instruction set v4.
 
 v0 was a PIO-like strawman. v1 fixed what transmit-side firmware found wrong
 with it, and v2 adds what receive-side firmware needed. v3 keeps the v2
 instructions and runs them on four engines that share 256 instructions of
-program memory and the pins. docs/isa-notes.md gives the reason for every
-feature.
+program memory and the pins. v4 adds what a low-speed USB host needed: a
+timed wait for a change (WATCH), the bit it found (`in timeout`), and a CRC
+unit. docs/isa-notes.md gives the reason for every feature.
 
 The chip (v3)
     Four engines, each with its own registers, FIFOs, flags and settings.
@@ -24,6 +25,8 @@ Machine state (per engine)
     tx fifo   host -> engine bytes, read by PULL and PEEK
     rx fifo   engine -> host bytes, written by PUSH
     flags     four sticky bits that the program sets and the host reads and clears
+    crc       16-bit CRC register, fed with every bit IN shifts into the ISR
+    timed out whether the last WATCH gave up (1) or saw its pin change (0)
 
 Program settings (loaded with the program, fixed while it runs)
     clkdiv     clocks per tick, 1-65536
@@ -34,12 +37,14 @@ Program settings (loaded with the program, fixed while it runs)
     escape     one input pin and one address: a WAIT can give up and jump there
     origin     where the program sits in program memory: the pc starts there,
                and wraps back there after the program's last instruction
+    timeout    how many ticks a WATCH waits for a change, 1-256
+    crc        a polynomial and a check value for the CRC unit (below)
 
 Timing
     One "tick" is `clkdiv` clocks. Every instruction takes 1 tick plus `delay`
-    (0-7) extra ticks; JMP has no delay. PULL, PEEK, PUSH and WAIT stall
-    (repeat every tick) until they can complete; the delay runs after they
-    complete. A WAIT that escapes jumps at once, without its delay.
+    (0-7) extra ticks; JMP has no delay. PULL, PEEK, PUSH, WAIT and WATCH
+    stall (repeat every tick) until they can complete; the delay runs after
+    they complete. A WAIT that escapes jumps at once, without its delay.
     A side-set takes effect on the instruction's first tick, stalled or not.
     Within a tick, pins are read before anything is written.
     Each engine has its own clkdiv. Engines started by the same host write
@@ -71,6 +76,7 @@ Encoding (16 bits)
                   at that level and the escape pin == escape level, jump to
                   the escape address instead.
     2   IN        [3:0] input pin                shift the pin into the ISR
+                  [4] = 1: shift the timed-out bit instead of a pin
     3   OUT       [3:0] output pin               shift an OSR bit onto the pin
     4   PIN       [7:6] action, [3:0] output pin low / high / float / toggle
     5   SET       [7] register, [6:0] value      x or y = value (0-127)
@@ -82,7 +88,12 @@ Encoding (16 bits)
                                                  which stays in the fifo
                                                  (stalls if empty)
                   [7:4] = 4  FLAG                [1:0] flag: set that flag
-    7   reserved
+                  [7:4] = 5  CRC                 [0] = 0: crc = 0; 1: crc = all
+                                                 ones, as wide as the polynomial
+    7   WATCH     [3:0] input pin                stall until the pin differs from
+                                                 its level on the WATCH's first
+                                                 tick, or give up on its
+                                                 `timeout`-th tick
 
     JMP conditions
     0   always
@@ -93,9 +104,25 @@ Encoding (16 bits)
     5   osr       shift one bit out of the OSR; jump if it is 1
     6   xney      x != y
     7   empty     the tx fifo is empty
+    8   timeout   the last WATCH gave up
+    9   crcok     crc == the check value
     16+n pin n    input pin n is high
 
     "float" turns a uio pin back into an input.
+
+    A WATCH sees a change from its second tick on, and a change on the tick it
+    would give up still counts. Like a WAIT it takes its delay after it ends,
+    either way; its side-set is on its first tick. Untimed waits (WAIT) and
+    WATCH are separate so that v3 programs are unchanged.
+
+CRC
+    Every IN feeds its bit into the CRC: crc = (crc >> 1) ^ (poly if the bit
+    differs from crc bit 0). That is a CRC sent LSB first, with the polynomial
+    reflected and right-aligned: USB CRC16 is 0xA001, CRC5 0x14, 1-Wire CRC8
+    0x8C. A CRC sent MSB first, like CAN's, works with its polynomial
+    bit-reversed (CAN CRC15: 0x4CD1), the register then holding it reversed.
+    After a packet and its CRC have gone in, `jmp crcok` compares the register
+    with the check value: for USB CRC16 from all ones, 0xB001.
 
     Reserved encodings must not be used. The emulator rejects them.
 """
@@ -113,10 +140,13 @@ SET_MAX = 127
 REG_MASK = 0xFF
 NUM_FLAGS = 4
 
-OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_PIN, OP_SET, OP_MISC = range(7)
-MISC_PULL, MISC_PUSH, MISC_MOV, MISC_PEEK, MISC_FLAG = range(5)
+OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_PIN, OP_SET, OP_MISC, OP_WATCH = range(8)
+MISC_PULL, MISC_PUSH, MISC_MOV, MISC_PEEK, MISC_FLAG, MISC_CRC = range(6)
+IN_TIMEOUT = 0x10  # IN argument bit: the timed-out bit, not a pin
+CRC_ONES = 0x01  # CRC argument bit
+MAX_TIMEOUT = 256
 
-CONDS = ["always", "xz", "xdec", "yz", "ydec", "osr", "xney", "empty"]
+CONDS = ["always", "xz", "xdec", "yz", "ydec", "osr", "xney", "empty", "timeout", "crcok"]
 COND_PIN = 0x10  # or-ed with an input pin index
 REGS = ["x", "y", "isr", "osr"]  # MOV operands; SET takes the first two
 PIN_ACTIONS = ["low", "high", "float", "toggle"]
@@ -165,6 +195,9 @@ class Program:
     escape_pin: int | None = None  # input pin index watched by `wait ... escape`
     escape_addr: int = 0  # where such a wait jumps to
     origin: int = 0  # address of the first instruction; also where the pc starts and wraps to
+    timeout: int = MAX_TIMEOUT  # ticks a WATCH waits, 1-256
+    crc_poly: int = 0  # reflected, right-aligned
+    crc_check: int = 0  # what `jmp crcok` compares the CRC with
 
     @property
     def last(self) -> int:
@@ -189,3 +222,16 @@ def relocate(prog: Program, origin: int) -> Program:
             ins = Instr(OP_JMP, ins.arg + shift, cond=ins.cond)
         words.append(encode(ins))
     return replace(prog, words=words, origin=origin, escape_addr=prog.escape_addr + shift)
+
+
+def crc_ones(poly: int) -> int:
+    """All ones, as wide as the polynomial: every bit up to its highest set bit."""
+    mask = poly
+    for shift in (1, 2, 4, 8):
+        mask |= mask >> shift
+    return mask & 0xFFFF
+
+
+def crc_step(crc: int, poly: int, bit: int) -> int:
+    return (crc >> 1) ^ (poly if (crc ^ bit) & 1 else 0)
+

@@ -26,6 +26,9 @@ def image(prog: Program) -> dict:
         "side_pin": prog.side_pin,
         "escape_pin": prog.escape_pin,
         "escape_addr": prog.escape_addr,
+        "timeout": prog.timeout,
+        "crc_poly": prog.crc_poly,
+        "crc_check": prog.crc_check,
     }
 
 

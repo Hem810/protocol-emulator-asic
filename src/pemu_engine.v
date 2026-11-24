@@ -1,5 +1,5 @@
 /*
- * Protocol emulator engine: executes instruction set v3 (see sw/pemu/isa.py).
+ * Protocol emulator engine: executes instruction set v4 (see sw/pemu/isa.py).
  *
  * The emulator in sw/pemu/emu.py is the golden model. This module matches it
  * tick for tick, which test/engine checks by running four of them, in
@@ -26,6 +26,9 @@ module pemu_engine #(
     input  wire [ADDR_W-1:0] cfg_esc_addr,   // where such a wait jumps to
     input  wire [ADDR_W-1:0] cfg_start,      // where the program starts, and where the pc wraps to
     input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
+    input  wire [      15:0] cfg_crc_poly,   // CRC polynomial, reflected and right-aligned
+    input  wire [      15:0] cfg_crc_check,  // what `jmp crcok` compares the CRC with
+    input  wire [       7:0] cfg_timeout,    // ticks a WATCH waits (0 = 256)
 
     // Program memory with a synchronous read: instr is the word that was at
     // fetch_addr on the previous clock edge.
@@ -53,14 +56,19 @@ module pemu_engine #(
 );
 
   localparam [2:0] OP_JMP = 3'd0, OP_WAIT = 3'd1, OP_IN = 3'd2, OP_OUT = 3'd3;
-  localparam [2:0] OP_PIN = 3'd4, OP_SET = 3'd5, OP_MISC = 3'd6;
+  localparam [2:0] OP_PIN = 3'd4, OP_SET = 3'd5, OP_MISC = 3'd6, OP_WATCH = 3'd7;
   localparam [3:0] MISC_PULL = 4'd0, MISC_PUSH = 4'd1, MISC_MOV = 4'd2;
-  localparam [3:0] MISC_PEEK = 4'd3, MISC_FLAG = 4'd4;
+  localparam [3:0] MISC_PEEK = 4'd3, MISC_FLAG = 4'd4, MISC_CRC = 4'd5;
 
   reg [ADDR_W-1:0] pc;
   reg [       7:0] x, y, isr, osr;
   reg [       2:0] delay;  // extra ticks left before the next instruction
   reg [      15:0] div;    // clocks into the current tick
+  reg [      15:0] crc;
+  reg              timed_out;    // the last WATCH gave up
+  reg              watching;     // a WATCH is under way
+  reg              watch_level;  // its pin's level on its first tick
+  reg [       7:0] watch_cnt;    // ticks it has run
 
   // ---- Timing ----------------------------------------------------------
 
@@ -83,6 +91,8 @@ module pemu_engine #(
   wire is_mov  = (op == OP_MISC) && (misc == MISC_MOV);
   wire is_peek = (op == OP_MISC) && (misc == MISC_PEEK);
   wire is_flag = (op == OP_MISC) && (misc == MISC_FLAG);
+  wire is_crc  = (op == OP_MISC) && (misc == MISC_CRC);
+  wire is_watch = (op == OP_WATCH);
 
   // ---- Pins as the program sees them -----------------------------------
 
@@ -96,7 +106,16 @@ module pemu_engine #(
 
   wire       osr_bit     = cfg_msb_first ? osr[7] : osr[0];
   wire [7:0] osr_shifted = cfg_msb_first ? {osr[6:0], 1'b0} : {1'b0, osr[7:1]};
-  wire [7:0] isr_shifted = cfg_msb_first ? {isr[6:0], in_bit} : {in_bit, isr[7:1]};
+  wire       in_src      = arg[4] ? timed_out : in_bit;  // `in timeout` shifts the timed-out bit
+  wire [7:0] isr_shifted = cfg_msb_first ? {isr[6:0], in_src} : {in_src, isr[7:1]};
+
+  // ---- CRC: every IN bit goes in, LSB-first style ------------------------
+
+  wire [15:0] crc_next = {1'b0, crc[15:1]} ^ ((crc[0] ^ in_src) ? cfg_crc_poly : 16'd0);
+  wire [15:0] crc_ones = cfg_crc_poly | (cfg_crc_poly >> 1) | (cfg_crc_poly >> 2) | (cfg_crc_poly >> 3) |
+                         (cfg_crc_poly >> 4) | (cfg_crc_poly >> 5) | (cfg_crc_poly >> 6) | (cfg_crc_poly >> 7) |
+                         (cfg_crc_poly >> 8) | (cfg_crc_poly >> 9) | (cfg_crc_poly >> 10) | (cfg_crc_poly >> 11) |
+                         (cfg_crc_poly >> 12) | (cfg_crc_poly >> 13) | (cfg_crc_poly >> 14) | (cfg_crc_poly >> 15);
 
   // ---- Control flow -----------------------------------------------------
 
@@ -113,6 +132,8 @@ module pemu_engine #(
         4'd5:    taken = osr_bit;
         4'd6:    taken = (x != y);
         4'd7:    taken = !tx_valid;
+        4'd8:    taken = timed_out;
+        4'd9:    taken = (crc == cfg_crc_check);
         default: taken = 1'b0;  // reserved
       endcase
   end
@@ -122,7 +143,14 @@ module pemu_engine #(
   wire waiting = (op == OP_WAIT) && (in_bit != arg[7]);
   wire escape  = waiting && arg[6] && (level[cfg_esc_pin] == arg[5]);
 
-  wire stall = (waiting && !escape) || ((is_pull || is_peek) && !tx_valid) || (is_push && !rx_ready);
+  // A WATCH ends when its pin differs from its level on the first tick, or on
+  // its `timeout`-th tick (8-bit count: a timeout of 0 is 256).
+  wire [7:0] watch_tick = watching ? watch_cnt + 8'd1 : 8'd1;  // this tick's number
+  wire       watch_seen = watching && (in_bit != watch_level);
+  wire       watch_end  = !watch_seen && (watch_tick == cfg_timeout);  // gives up
+  wire       watch_wait = is_watch && !watch_seen && !watch_end;
+
+  wire stall = (waiting && !escape) || ((is_pull || is_peek) && !tx_valid) || (is_push && !rx_ready) || watch_wait;
   wire done = exec && !stall;  // the instruction completes this clock
 
   wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? cfg_start : pc + 1'b1;
@@ -220,6 +248,11 @@ module pemu_engine #(
       osr     <= 8'd0;
       delay   <= 3'd0;
       div     <= 16'd0;
+      crc     <= 16'd0;
+      timed_out   <= 1'b0;
+      watching    <= 1'b0;
+      watch_level <= 1'b0;
+      watch_cnt   <= 8'd0;
       uo_out  <= 8'd0;
       uio_out <= 8'd0;
       uio_oe  <= 8'd0;
@@ -230,6 +263,12 @@ module pemu_engine #(
 
       if (tick && delay != 3'd0) delay <= delay - 3'd1;
 
+      if (exec && watch_wait) begin
+        watching  <= 1'b1;
+        watch_cnt <= watch_tick;
+        if (!watching) watch_level <= in_bit;
+      end
+
       if (done) begin
         delay <= (is_jmp || escape) ? 3'd0 : dly;
         case (op)
@@ -239,7 +278,15 @@ module pemu_engine #(
             if (cond == 5'd4) y <= y - 8'd1;
             if (cond == 5'd5) osr <= osr_shifted;
           end
-          OP_IN:  isr <= isr_shifted;
+          OP_IN: begin
+            isr <= isr_shifted;
+            crc <= crc_next;
+          end
+          OP_WATCH: begin
+            watching  <= 1'b0;
+            watch_cnt <= 8'd0;
+            timed_out <= watch_end;
+          end
           OP_OUT: osr <= osr_shifted;
           OP_SET: begin
             if (arg[7]) y <= {1'b0, arg[6:0]};
@@ -247,6 +294,7 @@ module pemu_engine #(
           end
           OP_MISC: begin
             if (is_pull || is_peek) osr <= tx_data;
+            if (is_crc) crc <= arg[0] ? crc_ones : 16'd0;
             if (is_mov) begin
               case (arg[3:2])
                 2'd0:    x <= mov_src;
@@ -256,7 +304,7 @@ module pemu_engine #(
               endcase
             end
           end
-          default: ;  // WAIT and PIN change no registers; opcode 7 is reserved
+          default: ;  // WAIT and PIN change no registers
         endcase
       end
     end

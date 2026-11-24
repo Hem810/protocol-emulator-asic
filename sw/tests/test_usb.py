@@ -9,7 +9,7 @@ from pemu.emu import Emu
 
 SOURCE = (Path(__file__).resolve().parent.parent / "programs" / "usb_host.s").read_text()
 DP, DM = 0, 1  # uio bits, as in usb_host.s
-TICK_NS = 2 * 1e9 / 48e6  # clkdiv 2 at 48 MHz: 16 ticks per bit
+TICK_NS = 1e9 / 48e6  # a tick per clock at 48 MHz: 32 ticks per bit
 
 
 class Bench:
@@ -88,7 +88,8 @@ def test_device_clock_off_and_jittery(rate, jitter_ns):
     # A low-speed device's clock may be 1.5% off, and the time from one
     # transition to the next may be off by 95 ns: 48 ns either way on each
     # transition. 75 ns gives 150 ns, about what a host must take from a
-    # device behind a hub. The firmware copes with up to about 80 ns.
+    # device behind a hub. The firmware copes with up to about 100 ns (80 with
+    # the device's clock 1.5% fast).
     device = UsbDevice(TICK_NS, rate=rate, jitter_ns=jitter_ns, seed=int(rate * 1000) + jitter_ns)
     bench = Bench(device)
     host = bench.host()
@@ -182,9 +183,8 @@ def test_a_bit_stuffing_error_is_flagged():
     assert device.missed_handshakes == 1
 
 
-def test_a_bad_crc_is_acknowledged_but_the_host_sees_it():
-    # The chip acknowledges any data packet, before the host could check it;
-    # the host finds the bad CRC afterwards, and that packet is lost.
+def test_a_bad_crc_is_not_acknowledged():
+    # The chip checks the CRC before it answers, so the device sends the packet again.
     device = UsbDevice(TICK_NS, bad_crc=1)
     bench = Bench(device)
     host = bench.host()
@@ -192,4 +192,5 @@ def test_a_bad_crc_is_acknowledged_but_the_host_sees_it():
     host.setup(0, usb.setup_request(0x80, usb.GET_DESCRIPTOR, 0x0100, 0, 18))
     with pytest.raises(usb.UsbError, match="bad CRC"):
         host.transfer_in(0, 0)
-    assert device.missed_handshakes == 0
+    assert host.transfer_in(0, 0) == (usb.DATA1, USB_DEVICE_DESCRIPTOR[:8])
+    assert device.missed_handshakes == 1  # the damaged one

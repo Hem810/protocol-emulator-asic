@@ -230,6 +230,7 @@ class Pemu:
         self.write(PROG_ADDR, data)  # PROG_DATA follows PROG_ADDR, then stays put
         div = image["clkdiv"] - 1
         side = image.get("side_pin") or 0
+        crc_poly, crc_check = image.get("crc_poly", 0), image.get("crc_check", 0)
         self.write(CLKDIV_L, [
             div & 0xFF, div >> 8,
             (0x10 if image.get("msb_first") else 0) | side,
@@ -238,6 +239,9 @@ class Pemu:
             image.get("escape_addr", 0) + origin,
             origin,
             origin + len(words) - 1,
+            crc_poly & 0xFF, crc_poly >> 8,
+            crc_check & 0xFF, crc_check >> 8,
+            image.get("timeout", 256) & 0xFF,
         ], engine)
 
     # FIFOs

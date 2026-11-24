@@ -311,19 +311,21 @@ async def test_settings(dut):
     chip = Chip(dut)
     await chip.reset()
     chip.layout.place(0, assemble(ECHO))  # block 0 is in use, so engine 2's program goes after it
-    prog = firmware("i2c_target.s")  # it uses every setting
+    prog = firmware("i2c_target.s")  # it uses every setting but the v4 ones, which are set here
+    prog.timeout, prog.crc_poly, prog.crc_check = 21, 0xA001, 0xB001
     await chip.load(prog, engine=2)
     placed = chip.layout.programs[2]
     assert (placed.origin, placed.last) == (32, 32 + len(prog.words) - 1)  # blocks 1 and 2
-    # CLKDIV low and high, PINCFG, OPENDRAIN, ESC_PIN, ESC_ADDR, START, LAST
-    expected = [1, 0, 0x10, 0x0C, 11, placed.escape_addr, placed.origin, placed.last]
+    # CLKDIV low and high, PINCFG, OPENDRAIN, ESC_PIN, ESC_ADDR, START, LAST,
+    # CRC_POLY low and high, CRC_CHECK low and high, TIMEOUT
+    expected = [1, 0, 0x10, 0x0C, 11, placed.escape_addr, placed.origin, placed.last, 0x01, 0xA0, 0x01, 0xB0, 21]
     assert expected == host.settings(placed)
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8, engine=2))) == [0x00] + expected
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 13, engine=2))) == [0x00] + expected
 
     # While an engine runs, its settings cannot be changed; another engine's can.
     await chip.run(2)
-    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09], engine=2))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 8, engine=2))) == [0x00] + expected
+    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09, 1, 2, 3, 4, 5], engine=2))
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 13, engine=2))) == [0x00] + expected
     await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x35], engine=3))
     assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 3, engine=3))) == [0x00, 0xA1, 0xA2, 0x15]
     # CTRL holds the run bits; blocks 1 and 2 belong to engine 2, the rest to engine 0.
@@ -526,7 +528,7 @@ async def test_usb_host(dut):
     await chip.reset()
     prog = firmware("usb_host.s")
     prog.clkdiv *= 5
-    bit_clocks = 16 * prog.clkdiv
+    bit_clocks = 32 * prog.clkdiv
     device = UsbDevice(tick_ns=20, bit_ns=20 * bit_clocks, rate=1.01, jitter_ns=20 * bit_clocks * 0.06)
     cocotb.start_soon(attach_usb(dut, device))
     await chip.start(prog)

@@ -39,6 +39,8 @@ module pemu_core (
   localparam [3:0] REG_STATUS = 4'd0, REG_FIFO = 4'd1, REG_FLAGS = 4'd2, REG_CLKDIV_L = 4'd3;
   localparam [3:0] REG_CLKDIV_H = 4'd4, REG_PINCFG = 4'd5, REG_OPENDRAIN = 4'd6, REG_ESC_PIN = 4'd7;
   localparam [3:0] REG_ESC_ADDR = 4'd8, REG_START = 4'd9, REG_LAST = 4'd10;
+  localparam [3:0] REG_CRC_POLY_L = 4'd11, REG_CRC_POLY_H = 4'd12, REG_CRC_CHECK_L = 4'd13;
+  localparam [3:0] REG_CRC_CHECK_H = 4'd14, REG_TIMEOUT = 4'd15;
 
   // ---- Settings: written by the host while the engine is halted -----------
 
@@ -50,6 +52,9 @@ module pemu_core (
   reg [ 7:0] cfg_esc_addr;
   reg [ 7:0] cfg_start;
   reg [ 7:0] cfg_last;
+  reg [15:0] cfg_crc_poly;
+  reg [15:0] cfg_crc_check;
+  reg [ 7:0] cfg_timeout;
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -61,6 +66,9 @@ module pemu_core (
       cfg_esc_addr  <= 8'd0;
       cfg_start     <= 8'd0;
       cfg_last      <= 8'd0;
+      cfg_crc_poly  <= 16'd0;
+      cfg_crc_check <= 16'd0;
+      cfg_timeout   <= 8'd0;
     end else if (wr && !run) begin
       case (reg_addr)
         REG_CLKDIV_L: cfg_clkdiv[7:0] <= wdata;
@@ -74,6 +82,11 @@ module pemu_core (
         REG_ESC_ADDR:  cfg_esc_addr <= wdata;
         REG_START:     cfg_start <= wdata;
         REG_LAST:      cfg_last <= wdata;
+        REG_CRC_POLY_L:  cfg_crc_poly[7:0] <= wdata;
+        REG_CRC_POLY_H:  cfg_crc_poly[15:8] <= wdata;
+        REG_CRC_CHECK_L: cfg_crc_check[7:0] <= wdata;
+        REG_CRC_CHECK_H: cfg_crc_check[15:8] <= wdata;
+        REG_TIMEOUT:     cfg_timeout <= wdata;
         default: ;
       endcase
     end
@@ -150,7 +163,11 @@ module pemu_core (
       REG_ESC_ADDR:  rdata = cfg_esc_addr;
       REG_START:     rdata = cfg_start;
       REG_LAST:      rdata = cfg_last;
-      default:       rdata = 8'h00;
+      REG_CRC_POLY_L:  rdata = cfg_crc_poly[7:0];
+      REG_CRC_POLY_H:  rdata = cfg_crc_poly[15:8];
+      REG_CRC_CHECK_L: rdata = cfg_crc_check[7:0];
+      REG_CRC_CHECK_H: rdata = cfg_crc_check[15:8];
+      default:         rdata = cfg_timeout;  // REG_TIMEOUT
     endcase
   end
 
@@ -170,6 +187,9 @@ module pemu_core (
       .cfg_esc_addr (cfg_esc_addr),
       .cfg_start    (cfg_start),
       .cfg_last     (cfg_last),
+      .cfg_crc_poly (cfg_crc_poly),
+      .cfg_crc_check(cfg_crc_check),
+      .cfg_timeout  (cfg_timeout),
       .fetch_addr   (fetch_addr),
       .instr        (instr),
       .tx_data      (tx_data),
