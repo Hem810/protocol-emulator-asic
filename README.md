@@ -5,6 +5,10 @@ a reprogrammable chip for bit-level protocols (UART, SPI, I2C, ...), targeting I
 Tiny Tapeout at 8x4 tiles. Built on the
 [Tiny Tapeout IHP Verilog template](https://github.com/TinyTapeout/ttihp-verilog-template).
 
+**Start with the write-up, [`docs/writeup.md`](docs/writeup.md):** what the chip is, how its
+instruction set was designed by writing protocols against it, what it runs, and how it is
+verified.
+
 ## Status
 
 - **Chip (`src/project.v`)**: four engines that share 256 instructions of program memory and
@@ -52,6 +56,7 @@ Tiny Tapeout at 8x4 tiles. Built on the
 | `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s` |
 | `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
+| `docs/writeup.md` | The write-up: the chip, its design, the protocols, the verification, and how AI was used |
 | `docs/info.md` | Datasheet page used by Tiny Tapeout: pins, host interface, how to test |
 | `docs/verification.md` | How the design is verified, and what is not covered yet |
 | `docs/isa-notes.md` | Why the instruction set and the chip look the way they do: what each version fixed, and open questions |

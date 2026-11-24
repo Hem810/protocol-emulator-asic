@@ -114,7 +114,7 @@ settings, then a start. A single program goes on a different engine and at a dif
 in each test, and the blocks it does not use are given to random engines, which must make no
 difference.
 
-Three kinds of run:
+Four kinds of run:
 
 - **The firmware.** Each of the twelve programs, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
