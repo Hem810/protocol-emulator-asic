@@ -18,10 +18,10 @@ verified.
   two engines talking to each other over the chip's own I2C pins. The previous version (one
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
-  utilisation of 8x4 tiles. Four engines on instruction set v3 passed it too: precheck, timing
-  at 50 MHz, and all 29 end-to-end tests on the gate-level netlist, at 59.4% utilisation.
-  Instruction set v4 (a CRC unit and a timed wait for a change) has not been through the flow
-  yet. See `docs/verification.md`.
+  utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
+  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 3.5 ns to
+  spare, and all 29 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
+  `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
   FIFOs, the program memory and the SPI interface are also proved formally against reference
@@ -35,13 +35,15 @@ verified.
   (START, repeated START, STOP, read, write, clock stretching), a JTAG controller (IR and DR
   scans of any length, daisy chains), a WS2812 LED driver, a 1-Wire controller (with ROM
   search), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
-  driver) and a low-speed USB host (it enumerates a device and reads a keyboard; the chip
-  recovers the clock, checks the CRC and answers the handshake, the host side does the rest). Each is tested
-  against a bus model or against its counterpart, all twelve run on
-  the chip, and they run side by side on the four engines. SPI modes 1-3 and everything from
-  JTAG to SWD were written after the instruction set was frozen and needed no change to it, and
-  neither did running them four at a time. The USB host was the first to ask for more: v4 is
-  what it asked for, and it runs every earlier program unchanged.
+  driver), a low-speed USB host (it enumerates a device and reads a keyboard; the chip
+  recovers the clock, checks the CRC and answers the handshake, the host side does the rest)
+  and a CAN node (`can_tx.s` and `can_rx.s` on two engines: arbitration, bit stuffing, the CRC
+  and the acknowledgement on the chip). Each is tested against a bus model or against its
+  counterpart, all fourteen run on the chip, and they run side by side on the four engines.
+  SPI modes 1-3 and everything from JTAG to SWD were written after the instruction set was
+  frozen and needed no change to it, and neither did running them four at a time. The USB host
+  was the first to ask for more: v4 is what it asked for, and it runs every earlier program
+  unchanged. CAN was then written against v4 frozen, and needed no change either.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
 
@@ -55,8 +57,8 @@ verified.
 | `test/engine/` | Lockstep tests: the RTL cluster against the chip model |
 | `test/mutation.py` | Mutation check for the RTL and the firmware |
 | `formal/run.py` | Formal proofs of the properties in the RTL's `ifdef FORMAL` blocks (Yosys and Z3) |
-| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
-| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s` |
+| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `can.py`, `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
+| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s`, `can_tx.s`, `can_rx.s` |
 | `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
 | `docs/writeup.md` | The write-up: the chip, its design, the protocols, the verification, and how AI was used |

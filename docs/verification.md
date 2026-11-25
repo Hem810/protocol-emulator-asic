@@ -116,7 +116,7 @@ difference.
 
 Four kinds of run:
 
-- **The firmware.** Each of the twelve programs, with its bus model attached, at its own clock
+- **The firmware.** Each of the fourteen programs, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
   three); the two SPI programs in all four modes. The I2C target is fed what it saw when the
   I2C controller firmware talked to it in the emulator.
@@ -215,11 +215,11 @@ through `pemu_core.v`, whose own mutant is caught).
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 96 firmware
-mutants, 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+runs the tests. A change the tests do not catch is a gap in the tests. There are 123 firmware
+mutants (27 of them in CAN), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-173 are caught. The 13 mutants in the modules with formal
+200 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.
@@ -282,22 +282,38 @@ One v4 mutant survived because it changed nothing: a WATCH that took its pin's l
 tick instead of only the first. Any change ends a watch, so until then the level is the one it
 started with. It was replaced by one that does change the behaviour.
 
+CAN, written against v4 frozen, found three gaps in its own tests, all closed:
+
+- No frame whose CRC ends in five equal bits, so no test of the stuff bit after a CRC, sending
+  or receiving. Random frames end that way only now and then, and these had not; two frames
+  chosen to end that way are now sent both ways.
+- No extended frame with a dominant SRR bit, which the standard has receivers accept. The bus
+  model can now send one, and the receiver must skip it like any other extended frame.
+- Nothing started a SOF while the transmitter was waiting to start its own, so it was never
+  tested that it joins one. A node whose clock is 2.5% fast now finishes the intermission first,
+  as the standard expects such a node to, and the transmitter must start with it and win.
+
+Before those, the CAN bus model found three timing mistakes in the programs themselves
+(`docs/isa-notes.md`, "v4, frozen: CAN"): an idle wait longer than the gap between frames, the
+receiver resynchronising on late recessive edges during arbitration, and the transmitter
+starting a few ticks after another node's SOF.
+
 ## The Tiny Tapeout flow
 
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) |
-| --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions |
-| Precheck | passed | passed | passed | passed |
-| Setup, hold violations | none | none | none | none |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns |
-| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min |
+| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) |
+| --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
+| Precheck | passed | passed | passed | passed | passed |
+| Setup, hold violations | none | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns |
+| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
@@ -342,8 +358,28 @@ antenna violations, 41,982 cells at 59.4%, and all 29 end-to-end tests passed on
 gate-level netlist, the USB host among them (10 minutes of the gate-level run). The setting
 has been taken out again, so the configuration is the Tiny Tapeout default.
 
-Instruction set v4 (the CRC unit and `watch`) has not been through the flow yet. Yosys puts it
-at about 18,800 generic cells against 18,000 for v3, with the longest path unchanged.
+Instruction set v4 (`4cf8933`) passed as well: precheck, no setup or hold violations, and all 29
+end-to-end tests on the gate-level netlist. Against v3 with the USB host (`c52ac3b`):
+
+- 48,531 cells instead of 41,982 (16% more), but only 7% more area (770,563 um2 of cells
+  instead of 717,579), so utilisation went from 59.4% to 63.8%. Most of the new cells are
+  small: logic gates went from 19,125 to 23,757 and inverters from 289 to 1,146, and there are
+  268 more flip-flops (the CRC registers, the `watch` counts and the new settings). In Yosys's
+  generic gates the chip went from 17,378 cells to 18,824, 8% more.
+- Setup slack at the slow corner went from 4.7 ns to 3.5 ns. The logic that decides whether an
+  instruction completes now also compares the `watch` count with its timeout and the CRC with
+  its check value, and that decision drives the pins and the next fetch address.
+- The 9 slew warnings are 4 nets in that logic, the worst 32% over the limit. The 20
+  capacitance warnings (18 at the slow corner) are the same kind as before: buffers on the
+  held write registers of program memory block 0 and on the bus write data, the worst 29% over
+  its limit. Timing is computed with the real loads and passes.
+- Like the earlier runs, it also reports fanout warnings (416, against 383 for `c52ac3b`), and
+  382 of them are clock-tree leaf buffers driving 9 to 20 flip-flops against a guideline of 8.
+  The precheck accepts all of these.
+- The build took 219 minutes, against 144 for `c52ac3b` and 105 for `2e534bd`.
+
+The CI test job ran the formal proofs for the first time with this push, with Ubuntu's Yosys,
+and all three passed.
 
 GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
 the layout to GitHub Pages, which is off while the repository is private.

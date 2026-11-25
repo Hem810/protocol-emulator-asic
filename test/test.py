@@ -18,6 +18,7 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
 import test_i2c_target as i2c_link  # noqa: E402
 from bus_models import (  # noqa: E402
+    CanNode,
     I2cTarget,
     OneWireBus,
     OneWireDevice,
@@ -33,7 +34,7 @@ from bus_models import (  # noqa: E402
     spi_controller_steps,
     uio_drive,
 )
-from pemu import onewire, swd, usb  # noqa: E402
+from pemu import can, onewire, swd, usb  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -269,6 +270,20 @@ def usb_link(chip: "Chip", bit_clocks: int):
         return bytes(received), flags
 
     return exchange
+
+
+async def attach_can(dut, *nodes: CanNode) -> None:
+    """A CAN bus on uio[0] with a pull-up and model nodes on it; the chip pulls it low or lets
+    go. uio[1] reads back as the chip drives it (TXING, between its two engines)."""
+    while True:
+        await FallingEdge(dut.clk)
+        level = 1
+        for node in nodes:
+            level &= node.drive()
+        bus = level & uio_level(dut, 0, 1)
+        for node in nodes:
+            node.step(bus)
+        dut.uio_in.value = bus | (uio_level(dut, 1, 0) << 1)
 
 
 async def attach_i2c_target(dut, target: I2cTarget) -> None:
@@ -539,6 +554,55 @@ async def test_usb_host(dut):
     assert await usb.drive_async(host_.get_descriptor(0, usb.DESC_DEVICE, 18), exchange) == USB_DEVICE_DESCRIPTOR
     await usb.drive_async(host_.set_address(0, 9), exchange)
     assert device.address == 9 and device.missed_handshakes == 0
+
+
+@cocotb.test(timeout_time=30, timeout_unit="ms")
+async def test_can_node(dut):
+    # A CAN node of two engines, can_tx.s on engine 0 and can_rx.s on engine 1, on one pin with
+    # another node, both sending. At 125 kbit/s (a bit is 400 clocks, 8 us), so that the SPI
+    # host keeps both engines' FIFOs moving.
+    chip = Chip(dut)
+    await chip.reset()
+    tx, rx = firmware("can_tx.s"), firmware("can_rx.s")
+    tx.clkdiv = rx.clkdiv = 16
+    ours = [can.Frame(0x123, b"\x11\x22"), can.Frame(0x18DA00F1, b"\x02\x10\x03", extended=True)]
+    theirs = [can.Frame(0x7E8, b"\x06\x50\x03\x00\x32\x01\xf4\x00")]
+    other = CanNode(tick_ns=20, bit_ns=8000, rate=1.004, jitter_ns=300, seed=1)
+    cocotb.start_soon(attach_can(dut, other))
+    await chip.load(tx, engine=0)
+    await chip.load(rx, engine=1)
+    await chip.run(0, 1)
+    await ClockCycles(dut.clk, 12 * 400)  # the receiver joins the bus: 10 bit times idle
+    other.queue += theirs
+
+    receiver, queue, sent = can.Receiver(), list(ours), []
+    to_send = {0: bytearray(can.tx_command(queue[0])), 1: bytearray(b"\x01")}  # 0x01: what can_rx PEEKs
+    for _ in range(400):
+        for engine in (0, 1):
+            flags = (await chip.transfer(host.read(host.REG_FLAGS, 1, engine)))[1]
+            if flags:
+                await chip.transfer(host.write(host.REG_FLAGS, [flags], engine))
+            status = await chip.status(engine)
+            if to_send[engine] and status.tx_room:
+                chunk = bytes(to_send[engine][: status.tx_room])
+                del to_send[engine][: len(chunk)]
+                await chip.transfer(host.write(host.REG_FIFO, chunk, engine))
+            data = b""
+            if status.rx_level:
+                data = (await chip.transfer(host.read(host.REG_FIFO, status.rx_level, engine)))[1:]
+            if engine == 1:
+                receiver.take(data, flags)
+            elif flags:
+                if flags & can.FLAG_SENT:
+                    sent.append(queue.pop(0))
+                if queue:  # the next frame, or this one again
+                    to_send[0] += can.tx_command(queue[0])
+        if not queue and other.sent == theirs and len(receiver.frames) == 2:
+            break
+    await ClockCycles(dut.clk, 12 * 400)  # the last EOF: a frame counts as sent at its ACK slot
+    assert sent == ours and other.received == ours
+    assert other.sent == theirs and other.errors == []
+    assert sorted(receiver.frames, key=str) == sorted([ours[0]] + theirs, key=str), "it hears the other node, and itself"
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")

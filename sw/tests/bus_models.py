@@ -1283,3 +1283,259 @@ class UsbDevice:
         self._tx = schedule
         self._after_tx = ("handshake" if payload is not None else None, end + 2 * bit_ns)
         self._state = _J
+
+
+# --- CAN -----------------------------------------------------------------------
+
+
+def can_crc15(bits: list[int]) -> int:
+    """The CAN CRC, as ISO 11898-1 describes the shift register: MSB first, from 0."""
+    reg = [0] * 15
+    for bit in bits:
+        feedback = bit ^ reg[14]
+        reg = [0] + reg[:14]
+        if feedback:
+            for tap in (14, 10, 8, 7, 4, 3, 0):  # x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1
+                reg[tap] ^= 1
+    return sum(b << i for i, b in enumerate(reg))
+
+
+def can_bits(frame, srr: int = 1) -> list[int]:
+    """A frame (pemu.can.Frame) from its SOF to the end of its CRC, before stuffing. An
+    extended frame's SRR bit is sent recessive; receivers must take it either way."""
+
+    def field(value: int, width: int) -> list[int]:
+        return [int(c) for c in format(value, f"0{width}b")]
+
+    if frame.extended:
+        head = [0] + field(frame.id >> 18, 11) + [srr, 1] + field(frame.id & 0x3FFFF, 18) + [int(frame.remote), 0, 0]
+    else:
+        head = [0] + field(frame.id, 11) + [int(frame.remote), 0, 0]
+    bits = head + field(frame.code, 4) + [b for byte in frame.data for b in field(byte, 8)]
+    return bits + field(can_crc15(bits), 15)
+
+
+class CanNode:
+    """A classical CAN node (ISO 11898-1), bit by bit: an independent controller on the bus.
+
+    Step it once per tick: drive() is what it puts on the bus for the tick (0
+    dominant, 1 recessive), and step(bus) gives it the bus level during the tick.
+
+    Its bit time is bit_ns / rate on its own clock. It samples at
+    `sample_point` of the bit, hard-synchronises on the falling edge of a SOF,
+    and resynchronises on every other recessive-to-dominant edge by at most
+    `sjw` of a bit, as the standard says; it moves each edge it sends by up to
+    `jitter_ns`. It waits for 11 recessive bits before it joins the bus.
+
+    It sends the frames in `queue` when the bus is idle, arbitrates, and sends
+    a frame again after losing arbitration or an error. It acknowledges every
+    frame it receives with a good CRC (unless `ack` is off), checks bit
+    stuffing, the CRC and the fixed-form bits, and signals any error with an
+    active error flag. `received`, `sent` and `errors` record what happened;
+    `bad_crc` sends the next n frames with a wrong CRC, and `srr` is the SRR bit
+    it sends in extended frames.
+    """
+
+    def __init__(self, tick_ns: float, bit_ns: float = 1000.0, rate: float = 1.0, sample_point: float = 0.75,
+                 sjw: float = 0.25, jitter_ns: float = 0.0, seed: int = 0, ack: bool = True, name: str = "node"):
+        self.tick_ns, self.name, self.ack = tick_ns, name, ack
+        self.bit = bit_ns / rate
+        self.sample, self.sjw = sample_point * self.bit, sjw * self.bit
+        self.jitter_ns = jitter_ns
+        self._rng = __import__("random").Random(seed)
+        self.queue: list = []
+        self.received: list = []
+        self.sent: list = []
+        self.errors: list[str] = []
+        self.lost = 0  # arbitration lost
+        self.bad_crc = 0
+        self.srr = 1
+        self.now = 0.0
+        self._bus = 1  # the bus on the last tick
+        self._drive, self._change = 1, None  # what it drives, and (time, level) of a change on the way
+        self._start, self._sampled = 0.0, False  # this bit's start, and whether it has been sampled
+        self._state, self._count = "integrate", 0
+        self._tx = None  # (frame, stuffed bits) while it transmits
+        self._bits: list[int] = []
+
+    def drive(self) -> int:
+        return self._drive
+
+    def step(self, bus: int) -> None:
+        if self._change and self._change[0] <= self.now:
+            self._drive, self._change = self._change[1], None
+        if self._bus and not bus:
+            self._falling_edge()
+        self._bus = bus
+        if not self._sampled and self.now >= self._start + self.sample:
+            self._sampled = True
+            self._receive(bus)
+        if self.now >= self._start + self.bit:
+            self._start += self.bit
+            self._sampled = False
+            self._new_bit()
+        self.now += self.tick_ns
+
+    # --- timing ------------------------------------------------------------
+
+    def _falling_edge(self) -> None:
+        if self._state in ("idle", "integrate") or (self._state == "intermission" and self._count == 2):
+            self._start, self._sampled = self.now, False  # hard synchronisation: a SOF
+            if self._state == "intermission":
+                self._state = "idle"
+            self._new_bit()
+        elif self._drive and not (self._change and self._change[1] == 0):  # not its own dominant edge
+            phase = self.now - self._start
+            if phase < self.sample:  # late: the bit started later than it thought
+                self._start += min(phase, self.sjw)
+            else:  # early: the next bit starts sooner
+                self._start -= min(self._start + self.bit - self.now, self.sjw)
+
+    def _set_drive(self, level: int) -> None:
+        if level != (self._change[1] if self._change else self._drive):
+            self._change = (self._start + self._rng.uniform(0, self.jitter_ns), level)
+
+    def _new_bit(self) -> None:
+        if self._state == "idle" and self.queue:
+            frame = self.queue[0]
+            bits = can_bits(frame, self.srr)
+            if self.bad_crc:
+                self.bad_crc -= 1
+                bits[-1] ^= 1
+            self._tx = (frame, _can_stuff(bits))
+            self._begin_frame()
+        if self._state in ("frame", "crc stuff") and self._tx:
+            self._set_drive(self._tx[1][self._count])
+        elif self._state == "error flag":
+            self._set_drive(0)
+        elif self._state == "ack" and not self._tx and self._crc_ok and self.ack:
+            self._set_drive(0)
+        else:
+            self._set_drive(1)
+
+    # --- receiving ----------------------------------------------------------
+
+    def _begin_frame(self) -> None:
+        self._state, self._count = "frame", 0  # _count: stuffed bits so far
+        self._bits, self._run, self._level = [], 0, None
+        self._head = self._total = None  # bits to the end of the DLC, and to the end of the CRC
+        self._crc_ok = False
+
+    def _error(self, what: str) -> None:
+        self.errors.append(f"{self.now:.0f} ns: {what}")
+        self._state, self._count = "error flag", 0
+        self._tx = None  # (a frame being sent stays queued, to go again)
+
+    def _receive(self, bit: int) -> None:
+        state = self._state
+        if state == "integrate":
+            self._count = self._count + 1 if bit else 0
+            if self._count == 11:
+                self._state = "idle"
+        elif state == "idle":
+            if not bit:
+                self._begin_frame()
+                self._frame_bit(bit)
+        elif state == "frame":
+            self._frame_bit(bit)
+        elif state == "crc stuff":
+            if self._tx and self._tx[1][self._count] != bit:
+                return self._error("bit error on the stuff bit after the CRC")
+            if bit == self._level:
+                return self._error("stuff error after the CRC")
+            self._state = "delimiter"
+        elif state == "delimiter":
+            if not bit:
+                return self._error("CRC delimiter dominant")
+            self._state = "ack"
+        elif state == "ack":
+            if self._tx and bit:
+                return self._error("no acknowledgement")
+            self._state = "ack delimiter"
+        elif state == "ack delimiter":
+            if not bit:
+                return self._error("ACK delimiter dominant")
+            if not self._tx and not self._crc_ok:
+                return self._error("CRC error")
+            self._state, self._count = "eof", 0
+        elif state == "eof":
+            if not bit and self._count < 6:
+                return self._error(f"EOF bit {self._count + 1} dominant")
+            self._count += 1
+            if self._count == 7:
+                frame = self._decode()
+                if self._tx:
+                    self.sent.append(self.queue.pop(0))
+                    self._tx = None
+                else:
+                    self.received.append(frame)
+                self._state, self._count = "intermission", 0
+        elif state == "intermission":
+            if not bit:
+                return self._error("dominant bit in the intermission")
+            self._count += 1
+            if self._count == 3:
+                self._state = "idle"
+        elif state == "error flag":
+            self._count += 1
+            if self._count == 6:
+                self._state, self._count = "error delimiter", 0
+        elif state == "error delimiter":
+            self._count = self._count + 1 if bit else 0  # recessive from when the other flags end
+            if self._count == 8:
+                self._state, self._count = "intermission", 0
+
+    def _frame_bit(self, bit: int) -> None:
+        if self._tx:
+            sent = self._tx[1][self._count]
+            if sent and not bit and self._in_arbitration():
+                self.lost += 1
+                self._tx = None
+            elif sent != bit:
+                return self._error(f"bit error: sent {sent}, read {bit}")
+        self._count += 1
+        if self._run == 5:  # this bit must be a stuff bit
+            if bit == self._level:
+                return self._error("stuff error")
+            self._run, self._level = 1, bit
+            return
+        self._run = self._run + 1 if bit == self._level else 1
+        self._level = bit
+        self._bits.append(bit)
+        n = len(self._bits)
+        if n == 14:  # the IDE bit
+            self._head = 39 if bit else 19
+        if n == self._head:  # the DLC is in
+            remote, code = self._bits[n - 7], int("".join(map(str, self._bits[n - 4 :])), 2)
+            self._total = n + (0 if remote else 8 * min(code, 8)) + 15
+        if n == self._total:
+            self._crc_ok = can_crc15(self._bits[:-15]) == int("".join(map(str, self._bits[-15:])), 2)
+            self._state = "crc stuff" if self._run == 5 else "delimiter"
+
+    def _in_arbitration(self) -> bool:
+        n = len(self._bits)  # the unstuffed bits before this one: SOF is 0, the ID starts at 1
+        return 1 <= n <= (32 if self._tx[0].extended else 13)
+
+    def _decode(self):
+        from pemu.can import Frame
+
+        b = self._bits
+        value = lambda lo, hi: int("".join(map(str, b[lo:hi])), 2)  # noqa: E731
+        extended = bool(b[13])
+        ident = (value(1, 12) << 18) | value(14, 32) if extended else value(1, 12)
+        head = 39 if extended else 19
+        remote, code = bool(b[head - 7]), value(head - 4, head)
+        n = 0 if remote else min(code, 8)
+        data = bytes(value(head + 8 * i, head + 8 * i + 8) for i in range(n))
+        return Frame(ident, data, extended, remote, None if (code == n and not remote) else code)
+
+
+def _can_stuff(bits: list[int]) -> list[int]:
+    out, run, level = [], 0, None
+    for bit in bits:
+        out.append(bit)
+        run, level = (run + 1, level) if bit == level else (1, bit)
+        if run == 5:
+            out.append(1 - bit)
+            run, level = 1, 1 - bit
+    return out

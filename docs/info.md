@@ -35,7 +35,8 @@ target on another share SCL and SDA, with only pull-ups outside.
 The repository has the assembler, a tick-accurate emulator, a model of the whole chip and
 tested firmware (`sw/`): a UART transmitter and receiver, an SPI controller and target in all
 four modes, an I2C controller and target, a JTAG controller, a WS2812 LED driver, a 1-Wire
-controller, a PS/2 host, an SWD debug probe and a low-speed USB host. The RTL is checked against the chip model clock
+controller, a PS/2 host, an SWD debug probe, a low-speed USB host and a CAN node (a
+transmitter and a receiver on two engines). The RTL is checked against the chip model clock
 by clock (`docs/verification.md`).
 
 ### Pins
@@ -142,6 +143,11 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
 - Low-speed USB: D+ on `uio[0]` and D- on `uio[1]`, each through a 27 ohm resistor, with 15k
   pull-downs on both; the device brings its own pull-up. Run the chip at 48 MHz. USB pads are
   3.3 V; a USB socket's 5 V only powers the device.
+- CAN: a 3.3 V transceiver, its TXD on `uio[0]` (open drain, with a pull-up) and its RXD on an
+  input (`-D RX=ui0` for both programs). Both CAN programs drive the same TX pin; the
+  transmitter raises `uio[1]` while it sends, which the receiver reads. Without a transceiver,
+  `uio[0]` with a pull-up is the bus itself, and two transmitters and a receiver on one chip
+  arbitrate there. 1 Mbit/s at 50 MHz; `clkdiv` 16 gives 125 kbit/s.
 
 Programs keep to the pins named in their source; a define moves them (for example
 `-D TX=uo5`), so several programs can share the Pmods.

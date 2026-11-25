@@ -37,13 +37,14 @@ from bus_models import (  # noqa: E402
     Tap,
     TapChain,
     USB_DEVICE_DESCRIPTOR,
+    CanNode,
     UsbDevice,
     Ws2812Chain,
     spi_controller_steps,
     uart_line,
     uio_drive,
 )
-from pemu import host, isa, onewire, swd, usb  # noqa: E402
+from pemu import can, host, isa, onewire, swd, usb  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -582,6 +583,59 @@ async def test_usb_host(dut, clkdiv):
     assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) == b"\x00\x00\x04\x00\x00\x00\x00\x00"
     assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) is None  # NAK
     assert device.address == 3 and device.missed_handshakes == 0
+
+
+def can_frames_from(data: bytes, count: int) -> list:
+    receiver = can.Receiver()
+    receiver.take(b"", 0)
+    receiver._bytes += data
+    return [receiver._frame() for _ in range(count)]
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_can_rx(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("can_rx.s", clkdiv), label="can_rx")
+    await ls.reset_and_load()
+    ls.send(b"\x01")  # the constant it PEEKs
+    frames = [can.Frame(0x123, b"\x01\x02\x03"), can.Frame(0x7FF, b"\xff" * 8), can.Frame(0, b"\x00" * 8),
+              can.Frame(0x2AA, b"\x55", dlc=None), can.Frame(0x18FF1234, b"x", extended=True), can.Frame(0x40)]
+    node, listener = CanNode(40, rate=1.003, jitter_ns=40, seed=1), CanNode(40, rate=0.998, name="listener")
+    node.queue += frames
+    for _ in range(25 * 130 * len(frames)):
+        level = node.drive() & listener.drive()
+        await ls.tick(uio=level)
+        chip = uio_drive(ls.emu, 0)
+        bus = level & (1 if chip is None else chip)
+        node.step(bus)
+        listener.step(bus)
+    standard = [f for f in frames if not f.extended]
+    assert node.sent == frames and node.errors == []
+    # Its bytes, less the extended frame's two before it skipped it.
+    data = bytes(ls.received)
+    skipped_at = sum(len(f.data) + 6 for f in frames[:4])
+    assert can_frames_from(data[:skipped_at] + data[skipped_at + 2 :], len(standard)) == standard
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 1])
+async def test_can_tx(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("can_tx.s", clkdiv), label="can_tx")
+    await ls.reset_and_load()
+    frames = [can.Frame(0x123, b"\x01\x02\x03"), can.Frame(0x7FF, b"\xff" * 8), can.Frame(0, b"\x00" * 8),
+              can.Frame(0x1ABCDE5, extended=True, remote=True, dlc=4), can.Frame(0x18FF1234, b"\x11\x22", True)]
+    node = CanNode(40, rate=0.997, jitter_ns=40, seed=2)
+    for frame in frames:
+        ls.send(can.tx_command(frame))
+    for _ in range(25 * 140 * len(frames)):
+        level = node.drive()
+        await ls.tick(uio=level)
+        chip = uio_drive(ls.emu, 0)
+        node.step(level & (1 if chip is None else chip))
+    assert node.received == frames and node.errors == []
+    assert ls.emu.flags == can.FLAG_SENT
 
 
 # --- random programs --------------------------------------------------------

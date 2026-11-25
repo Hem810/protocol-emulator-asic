@@ -14,7 +14,8 @@ written, so the gaps show, and then fixes what was found:
   instructions on four engines that share 256 instructions of program memory and the pins
   (see "v3: four engines" below). A low-speed USB host was then written for v3 unchanged.
 - **v4** (`sw/pemu/isa.py`) answers what USB found: a timed wait for a change, the bit it
-  found, and a CRC unit (see "v4: what USB asked for" below).
+  found, and a CRC unit (see "v4: what USB asked for" below). It was then frozen, and CAN was
+  written against it unchanged (see "v4, frozen: CAN").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -568,23 +569,101 @@ device leaves the CRC untouched, so it fails the check too, and the old byte-cou
 - Five more settings per engine (polynomial, check value, timeout), which fill registers 11 to
   15, so loading a program writes 13 setting bytes instead of 8.
 - Per engine: the CRC register, the timed-out bit and the watch's level and tick count, about
-  65 flip-flops with the settings. Yosys puts the chip at about 18,800 generic cells, against
-  18,000 for v3; the longest path is unchanged. It has not been through the flow yet.
+  65 flip-flops with the settings. Yosys puts the chip at 18,824 generic cells, against 17,378
+  for v3 (8% more).
+- Through the Tiny Tapeout flow (`4cf8933`): 48,531 cells and 63.8% utilisation, against
+  41,982 and 59.4% for v3 with the USB host, and 3.5 ns of setup slack at the slow corner
+  instead of 4.7 ns, because the decision whether an instruction completes now includes the
+  `watch` and CRC comparisons. Precheck and all 29 gate-level end-to-end tests passed.
+
+## v4, frozen: CAN
+
+v4 came from what one protocol, USB, asked for, so the question is whether it is any good for
+the next one. v4 was held fixed and CAN (classical CAN, ISO 11898-1) written against it: the
+one protocol the competition suggests that had not been attempted. It needed no change.
+
+| Program | Instructions | Does |
+| --- | --- | --- |
+| `can_tx.s` | 64 (two blocks) | sends any frame, standard or extended, data or remote: bit stuffing, arbitration, the ACK check |
+| `can_rx.s` | 126 (four blocks) | receives standard data frames: clock recovery, destuffing, the CRC check, the acknowledgement, error flags; skips extended and remote frames |
+
+A node is both, on two engines sharing the bus pin, at 25 ticks a bit (1 Mbit/s at 50 MHz).
+The host builds a frame and its CRC for the transmitter, and puts the receiver's pieces back
+together (`sw/pemu/can.py`). The tests run them against a CAN node modelled from the standard,
+with its own encoder and CRC, which resynchronises only on recessive-to-dominant edges, as the
+standard says.
+
+### What the v4 features did
+
+- **`watch`, three ways.** The receiver follows the other node's clock with it, as the USB
+  host does: a window of 4 ticks either side of each expected edge. The transmitter uses it
+  to wait for half a bit for another node's SOF before starting its own, and joins one if it
+  comes; the standard needs this, because a node with a fast clock finishes the intermission
+  first. And `watch` on a pin that does not change, TXING, is a 13-tick delay in one
+  instruction.
+- **The CRC unit, with another polynomial.** CAN's CRC15 is sent MSB first; with the
+  polynomial bit-reversed (`.crc 0x4CD1, 0`) the unit takes it as it comes, and a good frame
+  leaves 0. The receiver decides the acknowledgement with `jmp crcok`, in the bit after the
+  CRC delimiter, which is what CAN requires. The tests check the unit against CRC15's
+  catalogue check value.
+
+### What got in the way
+
+1. **Registers, again.** One engine doing both directions would need the bit count, the stuff
+   count, the byte count, the bits coming in and the bits going out at once. So a node takes
+   two engines. On the receive side all four registers are busy in the data, so the program
+   counts the bits of a chunk with a 1 in the OSR that comes out with the chunk's last bit,
+   chooses what to do at the end of a header chunk down a chain of `jmp xdec` on X, and gets a
+   constant (0x01, the marker for an 8-bit chunk) by `peek`-ing a byte the host leaves in its
+   FIFO. A host-supplied constant through PEEK is a trick worth keeping.
+2. **A watch sees any edge.** CAN resynchronises only on recessive-to-dominant edges, because
+   the bus goes recessive only when the last transmitter lets go: during arbitration that edge
+   comes late, from whichever node is late. The receiver resynchronises on both, and the tests
+   showed it: two transmitters a few ticks apart moved it late, and the next dominant edge fell
+   outside a 3-tick window. It has 4 now. A watch for one kind of edge (a change to a given
+   level) would do it properly; it is the first thing a v5 would add for CAN.
+3. **One timeout per program.** The receiver's is its window (9 ticks); the transmitter's is
+   its delay and its join window (13). Neither needed a second, but a program that wanted
+   both a short window and a long wait could not have them.
+4. **Program memory.** 190 instructions for a node, three quarters of the chip. Receiving
+   extended and remote frames, rather than skipping them, would need about 30 more and does
+   not fit beside the transmitter; the transmitter already sends them.
+
+Left to the host, or out: error counting, error-passive and bus-off (the flags tell the host
+of each error, so it can count); the transmitter's own error flags after a bit error or a
+missing acknowledgement; and it reports a frame sent at its ACK slot, before the EOF.
+
+### What the tests found in the programs
+
+The bus model found three timing mistakes, each of which would have stopped a real network:
+
+- The receiver waited 11 bit times of recessive bus before taking a SOF, as the standard
+  says, but measured from its polls that is longer than the gap between two frames, so on a
+  busy bus it could miss every one. It waits 9.6 bit times: no frame is recessive that long
+  inside.
+- The resynchronisation on late recessive edges, above.
+- The transmitter started its SOF up to 4 ticks after another node's when that came between
+  two of its polls, so the arbitration ran out of step. Its last look at the bus is now the
+  tick before it starts, and it joins a SOF it sees with the watch.
+
+Mutation found three gaps in the tests, all closed: no frame whose CRC ends in five equal bits
+(so a stuff bit follows it), no extended frame with a dominant SRR bit (which receivers must
+take), and nothing that started a SOF while the transmitter was waiting to.
 
 ## Still open
 
-- About 40% of the 8x4 area is left. Latches instead of flip-flops for program memory would
+- About 36% of the 8x4 area is left. Latches instead of flip-flops for program memory would
   roughly halve the storage, if more room is needed.
-- 14 capacitance warnings are left, on long wires that carry the program-write registers and
+- 20 capacitance warnings are left, on long wires that carry the program-write registers and
   the bus write data across the die (`docs/verification.md`). The flow's post-routing repair
   step, off in the Tiny Tapeout configuration, was tried and did not clear them: they only
-  show after detailed routing, so it was taken out again. They stay as warnings, about 25%
+  show after detailed routing, so it was taken out again. They stay as warnings, about 29%
   over the limit at worst.
 - Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
   did not.
 - No call and return, and no XOR beyond the CRC unit. The `misc` sub-opcodes 6-15 are free.
-- CAN would test v4 next: bit stuffing, resynchronising on edges, arbitration on an open-drain
-  line, and an MSB-first CRC15.
+- A watch for one kind of edge, for CAN's resynchronisation (above), and a way to receive
+  extended frames in the space CAN leaves.
 
 ## Settled while writing the RTL
 
