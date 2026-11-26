@@ -493,14 +493,21 @@ async def test_onewire(dut, clkdiv):
     await ls.reset_and_load()
     device = OneWireDevice(0x1B81C, family=0x02, hold_us=15)
     bus = OneWireBus(device, tick_us=2.0)
-    ls.send(onewire.RESET + onewire.touch(0x33) + onewire.touch(0xFF) * 8)  # READ ROM
-    for _ in range(4000):
-        await ls.tick(uio=bus.level())
-        bus.step(uio_drive(ls.emu, 0) == 0)
-        if len(ls.received) == 10:
-            break
-    assert onewire.present(ls.received[0])
-    assert bytes(onewire.touched(r) for r in ls.received[2:]) == device.rom
+    # READ ROM, with the CRC checked on the chip: a good ROM, then one with a bit wrong
+    read_rom = onewire.RESET + onewire.touch(0x33) + onewire.CRC + onewire.touch(0xFF) * 8 + onewire.CRC
+    good = device.rom
+    for rom in (good, good[:7] + bytes([good[7] ^ 0x40])):
+        device.rom = rom
+        ls.received.clear()
+        ls.send(read_rom)
+        for _ in range(4000):
+            await ls.tick(uio=bus.level())
+            bus.step(uio_drive(ls.emu, 0) == 0)
+            if len(ls.received) == 12:
+                break
+        assert onewire.present(ls.received[0])
+        assert bytes(onewire.touched(r) for r in ls.received[3:11]) == rom
+        assert onewire.crc_good(ls.received[11]) == (rom == good)
 
 
 @cocotb.test()

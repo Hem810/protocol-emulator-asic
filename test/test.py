@@ -515,9 +515,11 @@ async def test_onewire(dut):
     prog = firmware("onewire.s")
     prog.clkdiv //= 10
     await chip.start(prog)
-    reply = await chip.exchange(onewire.RESET + onewire.touch(0x33) + onewire.touch(0xFF) * 8, 10)  # READ ROM
+    # READ ROM, with the chip checking its CRC
+    reply = await chip.exchange(onewire.RESET + onewire.touch(0x33) + onewire.CRC + onewire.touch(0xFF) * 8 + onewire.CRC, 12)
     assert onewire.present(reply[0])
-    assert bytes(onewire.touched(r) for r in reply[2:]) == device.rom
+    assert bytes(onewire.touched(r) for r in reply[3:11]) == device.rom
+    assert onewire.crc_good(reply[11])
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")

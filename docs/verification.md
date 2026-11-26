@@ -56,7 +56,9 @@ being right, the tests check:
   480-960 us and 480 us before the next slot; a slot low for 1-15 or 60-120 us, at least 60 us
   apart, with 1 us of recovery). Presence pulses at both ends of the standard's range, a device
   that holds a 0 for only the minimum 15 us, an empty bus, READ ROM, MATCH ROM with two
-  devices, the scratchpad with its CRC, and a ROM search over five devices.
+  devices, the scratchpad with its CRC, and a ROM search over five devices. The chip checks
+  the CRC8 of a ROM and of scratchpads of random data, good and with one of the 72 bits sent
+  wrong (the device model can flip a bit, as noise on the bus would).
 - **PS/2:** the keyboard model clocks frames, honours inhibit and request-to-send, aborts and
   resends when the host takes the bus mid-frame, acknowledges and answers commands, and checks
   that the host held the clock low for 100 us and changed DATA only while the clock was low. Its
@@ -215,11 +217,11 @@ through `pemu_core.v`, whose own mutant is caught).
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 123 firmware
-mutants (27 of them in CAN), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+runs the tests. A change the tests do not catch is a gap in the tests. There are 132 firmware
+mutants (27 of them in CAN, 13 in PS/2 and 12 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-200 are caught. The 13 mutants in the modules with formal
+209 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.

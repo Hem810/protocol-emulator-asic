@@ -15,7 +15,8 @@ written, so the gaps show, and then fixes what was found:
   (see "v3: four engines" below). A low-speed USB host was then written for v3 unchanged.
 - **v4** (`sw/pemu/isa.py`) answers what USB found: a timed wait for a change, the bit it
   found, and a CRC unit (see "v4: what USB asked for" below). It was then frozen, and CAN was
-  written against it unchanged (see "v4, frozen: CAN").
+  written against it unchanged (see "v4, frozen: CAN"). The PS/2 host and the 1-Wire
+  controller were then rewritten to use the CRC unit (see "v4 in two older programs").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -650,6 +651,41 @@ Mutation found three gaps in the tests, all closed: no frame whose CRC ends in f
 (so a stuff bit follows it), no extended frame with a dominant SRR bit (which receivers must
 take), and nothing that started a SOF while the transmitter was waiting to.
 
+## v4 in two older programs: PS/2 parity and the 1-Wire CRC8
+
+The CRC unit came in for USB, with its polynomial a setting. Two v2 programs had worked
+around the lack of it, and were rewritten to use it, with no change to v4.
+
+| | on v2 | on v4 |
+| --- | --- | --- |
+| `ps2_host.s` | 63 instructions; parity by counting 1s down in Y | 57; parity from the CRC unit, both ways |
+| `onewire.s` | 29; the host checks every CRC8 | 32 (one block); the chip checks it, and answers good or bad |
+
+**PS/2.** Parity is a CRC of one bit, with the polynomial x + 1 (`.crc 1, 0`). Started from
+1 (`crc ones`), the register holds the odd-parity bit of the bits so far. Receiving, the
+parity bit goes in after the data and a right frame leaves 0, which `jmp crcok` tests at the
+stop bit. The ISR holds only 8 bits, and the parity bit has to go in through it, so X keeps
+the byte meanwhile (`mov x, isr`, `in`, `mov isr, x`). Sending, each bit is read back into the
+CRC once the device's clock has risen, by when the line has too (the rise-time bug under
+PS/2 above came from reading it at once), and `jmp crcok` picks the parity bit to send.
+
+**1-Wire.** `.crc 0x8C, 0` is the 1-Wire CRC8, and every bit read goes into it. A new command,
+`crc`, answers 0 if the bits read since the last `crc` end in their CRC (a ROM code, or a
+scratchpad and its CRC byte), 0x80 if not, and starts the CRC again; the host sends one
+before and one after the bytes (`OneWire.read(n, crc=True)`). The answer is built from what
+is at hand: Y, which the program never sets, gives the 0, and `in` from the idle bus the 1.
+To fit the command in one block, two things changed:
+
+- The reset pulse is a `watch` on the pin the program is holding low, which cannot change, so
+  it always runs its full timeout of 256 ticks (514 us). That replaces a counted loop.
+- The reset is now the last thing in the program, so its recovery loop wraps round to the
+  start with no jump, and the opening `pin high`, which did nothing (a program starts with
+  its open-drain pins released), is gone.
+
+The touch command's bit count moved up a bit, to make room for the new command
+(`(n - 1) << 2`). The ROM search still checks its CRC on the host: the bits it writes go
+into the CRC as well as the ones it reads.
+
 ## Still open
 
 - About 36% of the 8x4 area is left. Latches instead of flip-flops for program memory would
@@ -662,6 +698,7 @@ take), and nothing that started a SOF while the transmitter was waiting to.
 - Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
   did not.
 - No call and return, and no XOR beyond the CRC unit. The `misc` sub-opcodes 6-15 are free.
+  The PS/2 host still repeats its receive and send loops.
 - A watch for one kind of edge, for CAN's resynchronisation (above), and a way to receive
   extended frames in the space CAN leaves.
 

@@ -19,9 +19,11 @@ tiles.
   took most of its program, and it could not check a CRC. So v4 adds a timed wait for a change
   and a CRC unit, and nothing else; every earlier program runs on it unchanged. v4 was then
   frozen in turn, and CAN, the one suggested protocol left, was written against it unchanged.
-- **What it runs:** fourteen programs, 590 instructions in all. UART both ways; SPI controller
+  The CRC unit then took over the PS/2 host's parity and the 1-Wire CRC8.
+- **What it runs:** fourteen programs, 587 instructions in all. UART both ways; SPI controller
   and target in all four modes; I2C controller (100 and 400 kHz) and target; a JTAG probe; a
-  WS2812 driver; a 1-Wire controller with ROM search; a PS/2 host; an SWD probe; a low-speed
+  WS2812 driver; a 1-Wire controller with ROM search and the CRC8 checked on the chip; a PS/2
+  host; an SWD probe; a low-speed
   USB host that enumerates a device; and a CAN node, as a transmitter and a receiver on two
   engines. Up to four run at once, as long as they fit in the eight blocks of program memory.
 - **What four engines make possible:** every engine reads the pins as the chip drives them, so
@@ -36,7 +38,7 @@ tiles.
     120,000 ticks of random programs with coverage targets.
   - The chip is tested end to end through its pins, on the RTL and on the gate-level netlist.
   - Three modules are proved formally.
-  - A mutation check breaks the design and the firmware 202 ways, and every break is caught.
+  - A mutation check breaks the design and the firmware 211 ways, and every break is caught.
 - **It passes the Tiny Tapeout flow:** GDS and precheck, timing at 50 MHz with 3.5 ns to spare
   at the slow corner, and all 29 end-to-end tests on the gate-level netlist (the CAN one was
   added since). It uses 63.8% of the area.
@@ -167,7 +169,9 @@ straight into the NRZI bit: a change is a 0, no change a 1. The CRC unit takes i
 as a setting, so it is not a USB feature: it does any CRC of up to 16 bits sent LSB first, and
 with the polynomial bit-reversed, one sent MSB first. The tests check it against the standard
 check values for USB's CRC16 and CRC5, 1-Wire's CRC8 and CAN's CRC15, and with polynomial 1 it
-computes parity.
+computes parity. Four programs use it: USB, the CAN receiver, and, rewritten for it, the PS/2
+host (parity, which saved 6 instructions) and the 1-Wire controller (the CRC8, checked on the
+chip instead of the host).
 
 ### 2.4 Spending the area: v3
 
@@ -206,8 +210,8 @@ written against an instruction set that was not changed for them.
 | SPI modes 1-3, controller and target | the mode 0 programs, built with other `.define`s | 13 and 20 | none |
 | JTAG probe | `jtag.s` | 21 | none |
 | WS2812 LEDs | `ws2812.s` | 9 | none |
-| 1-Wire controller, with ROM search | `onewire.s` | 29 | none |
-| PS/2 host, both ways | `ps2_host.s` | 63 | none |
+| 1-Wire controller, with ROM search | `onewire.s` | 29 (32 on v4, with the CRC8 on the chip) | none |
+| PS/2 host, both ways | `ps2_host.s` | 63 (57 on v4, with parity from the CRC unit) | none |
 | SWD probe | `swd.s` | 23 | none |
 | Four programs at once | any | | none |
 | Low-speed USB host | `usb_host.s` | 145 on v3 (125 on v4) | none; it then showed what v4 should add |
@@ -218,15 +222,21 @@ osr` to read control bits from the host or test a computed bit, waits that give 
 xney`. Some protocols needed a trick, and the tricks show what the instruction set can stretch
 to:
 
-- **Parity without XOR (PS/2).** Y counts the 1 bits down from 1, so bit 0 of Y ends up as the
-  odd-parity bit; `mov osr, y` and `out` send it. Receiving, the start, data and parity bits
-  are all counted, and the frame is good if bit 0 of Y ends up 0.
+- **Parity without XOR (PS/2).** On v2, Y counted the 1 bits down from 1, so bit 0 of Y ended
+  up as the odd-parity bit; receiving, the frame was good if it ended up 0. On v4 the CRC unit
+  does it, as a CRC of one bit (polynomial x + 1), and the ISR's 8 bits are the only snag: the
+  parity bit must go in through it, so X keeps the byte meanwhile.
 - **Exact bit timing across a byte boundary (WS2812).** Every bit must be exactly 10 ticks, but
   fetching the next byte takes ticks. The eighth bit is written out after the loop, as the
   program's last instruction, so the pc wraps to `pull` with no jump, and the `pull` and `set`
   fill the eighth bit's low time.
 - **The ROM search on a host (1-Wire).** The program does bit-sized touches; the host walks the
   search tree. It found five devices whose ROMs differ only in their lowest and highest bits.
+- **A delay from a wait that cannot end (1-Wire on v4).** To fit a CRC command in one block,
+  the 514 us reset pulse is a `watch` on the pin the program is holding low: it cannot change,
+  so the watch always runs its full timeout, and a counted loop goes. The CRC command answers
+  0 or 0x80 with no constant to hand: Y, which the program never sets, gives the 0, and `in`
+  from the idle bus the 1.
 - **Clock recovery in software (USB).** See below.
 
 ### Low-speed USB
@@ -305,7 +315,7 @@ The receiver resynchronises on both, with a wider window to absorb it.
 | I2C | controller and target | 100 kHz and 400 kHz (controller), clock stretching, repeated START, reads and writes | an I2C memory model that checks bus timing, and each other |
 | JTAG | probe | IR and DR scans of any length, daisy chains | TAP models that follow the IEEE 1149.1 state machine |
 | WS2812 | driver | 1.2 us bits | an LED model that checks pulse widths |
-| 1-Wire | controller | reset, presence, bit and byte I/O, ROM search | devices on a bus model |
+| 1-Wire | controller | reset, presence, bit and byte I/O, ROM search, CRC8 checked on the chip | devices on a bus model, one with noise |
 | PS/2 | host | both directions, parity, flow control | a keyboard model with line rise times |
 | SWD | probe | line reset, DPIDR, MEM-AP reads and writes, WAIT, FAULT, parity errors | a debug port model |
 | USB 1.1 low speed | host | enumeration, interrupt reports, NAKs, timeouts, bit stuffing both ways, clock and jitter tolerance, CRC checked on the chip | a device model with its own decoder and CRCs |
@@ -348,8 +358,8 @@ and through the chip's pins end to end (on the gate-level netlist too).
 | The FIFO, the program memory, the SPI interface | reference models, proved equal for every input | `formal/run.py` |
 | All of the above | deliberately broken RTL and firmware | `test/mutation.py` |
 
-The tests: 433 software tests, 46 lockstep tests, 30 end-to-end tests, three formal proofs, and
-202 mutants. All of it uses open-source tools: Python, cocotb, Icarus Verilog, Verilator, Yosys
+The tests: 439 software tests, 46 lockstep tests, 30 end-to-end tests, three formal proofs, and
+211 mutants. All of it uses open-source tools: Python, cocotb, Icarus Verilog, Verilator, Yosys
 and Z3.
 
 ### 6.2 Bus models
@@ -412,10 +422,10 @@ being reloaded anyway, but the strobes are now gated with the reset and the proo
 ### 6.6 Testing the tests
 
 `test/mutation.py` makes one small change at a time to the RTL or a firmware program and runs
-the tests; a change that survives is a gap in the tests. There are 123 firmware mutants, 18 in
-the host interface and 59 in the engines and cluster, and all 200 are caught. The 13 mutants in
+the tests; a change that survives is a gap in the tests. There are 132 firmware mutants, 18 in
+the host interface and 59 in the engines and cluster, and all 209 are caught. The 13 mutants in
 the modules with formal properties are also run against the proofs alone, and all are caught.
-Two of those 13 no simulation test can see, which makes 202 in all. One v4 mutant survived
+Two of those 13 no simulation test can see, which makes 211 in all. One v4 mutant survived
 because it changed nothing (a `watch` that took its pin's level on every tick, not only the
 first, which is the same thing, since any change ends it), and was replaced.
 
@@ -561,9 +571,6 @@ way to check a CRC, are what v4 answers. What remains:
 - **Registers.** A CAN node needs two engines, and its receiver needs a constant from the
   host. Receiving extended and remote frames, rather than skipping them, would need about 30
   more instructions, which do not fit beside the transmitter.
-- **The CRC unit could do more.** It could give 1-Wire its CRC8 on the chip (the host checks
-  it now), and the PS/2 host its parity in one instruction instead of counting; neither
-  program has been rewritten for it.
 - **No call and return.** The PS/2 host repeats its receive and send loops.
 
 Not done yet:

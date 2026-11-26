@@ -34,7 +34,7 @@ verified.
   (all four modes, chosen when the program is assembled), an I2C controller and an I2C target
   (START, repeated START, STOP, read, write, clock stretching), a JTAG controller (IR and DR
   scans of any length, daisy chains), a WS2812 LED driver, a 1-Wire controller (with ROM
-  search), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
+  search; the CRC8 checked on the chip), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
   driver), a low-speed USB host (it enumerates a device and reads a keyboard; the chip
   recovers the clock, checks the CRC and answers the handshake, the host side does the rest)
   and a CAN node (`can_tx.s` and `can_rx.s` on two engines: arbitration, bit stuffing, the CRC

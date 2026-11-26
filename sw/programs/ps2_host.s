@@ -10,12 +10,14 @@
 ;          device clock the byte in. Flag 1 is raised if the device does not
 ;          acknowledge it. A keyboard answers most commands with 0xFA.
 ;
-; Parity is worked out on the chip, both ways, by counting the 1 bits down in
-; Y from 1: bit 0 of Y is then the odd-parity bit of what has been counted.
+; Parity is worked out on the chip, both ways, by the CRC unit: parity is a
+; CRC of one bit, with the polynomial x + 1. Started from 1, every bit IN
+; shifts goes into it, so it holds the odd-parity bit of the bits so far, and 0
+; once a right parity bit has gone in too.
 ;
 ; A released line takes microseconds to rise through its pull-up, so the
 ; program never reads back a line it has just let go of: it waits for it to
-; read high, or takes the bit from the OSR instead.
+; read high, or for the device's clock to rise (half a clock later).
 ;
 ; While a received byte waits for room in the FIFO the clock is held low, which
 ; tells the device to keep its next byte, so nothing is lost if the host is slow.
@@ -25,6 +27,7 @@
 
 .clkdiv 50
 .order lsb
+.crc 1, 0                       ; parity: x + 1; a right frame leaves 0
 .define CLK  uio0
 .define DATA uio1
 .opendrain CLK DATA
@@ -35,34 +38,29 @@ idle:   jmp empty, look         ; a byte to send?
         jmp send
 look:   jmp pin CLK, idle       ; no: has the device started a frame?
 ; --- receive. The start bit's clock is low now.
+        crc ones
         set x, 8                ; the start bit and 8 data bits; the start bit
-        set y, 1                ; ends up shifted out of the ISR
-rbit:   wait 0, CLK
+rbit:   wait 0, CLK             ; ends up shifted out of the ISR
         in DATA
-        jmp pin DATA, rone
-        jmp rnext
-rone:   jmp ydec, rnext         ; count a 1
-rnext:  wait 1, CLK
+        wait 1, CLK
         jmp xdec, rbit
-        wait 0, CLK             ; the parity bit
-        jmp pin DATA, rpone
-        jmp rpar
-rpone:  jmp ydec, rpar
-rpar:   mov osr, y              ; bit 0: 1 if the start bit, data and parity are wrong
+        wait 0, CLK             ; the parity bit: into the CRC through the
+        mov x, isr              ; ISR, which X keeps the byte from meanwhile
+        in DATA
+        mov isr, x
         wait 1, CLK
         wait 0, CLK             ; the stop bit
         jmp pin DATA, rstop
-        flag 0
-        jmp rend
-rstop:  jmp osr, rbad
-        wait 1, CLK             ; the frame is over
+        jmp rbad
+rstop:  jmp crcok, rgood        ; the parity
+rbad:   flag 0
+rend:   wait 1, CLK             ; (until the clock is seen high again)
+        jmp idle
+rgood:  wait 1, CLK             ; the frame is over
         pin low, CLK            ; hold the device off until the FIFO has room
         push
         pin high, CLK
         jmp rend
-rbad:   flag 0
-rend:   wait 1, CLK             ; (until the clock is seen high again)
-        jmp idle
 ; --- send
 send:   pull
         pin low, CLK            ; inhibit for 108 us
@@ -72,20 +70,19 @@ inhib:  mov y, y          [7]
         pin low, DATA           ; the start bit: a request to send
         pin high, CLK           ; let the device clock the rest
         wait 1, CLK
+        crc ones
         set x, 7
-        set y, 1
 sbit:   wait 0, CLK             ; the device wants the next bit
-        jmp osr, sone           ; (not out DATA: a released line reads low
-        pin low, DATA           ; until it has risen, so reading it back
-        jmp snext               ; would miscount the parity)
-sone:   pin high, DATA
-        jmp ydec, snext         ; count a 1
-snext:  wait 1, CLK             ; it reads the bit while the clock is high
+        out DATA
+        wait 1, CLK             ; it reads the bit while the clock is high
+        in DATA                 ; the bit, risen by now: into the CRC
         jmp xdec, sbit
         wait 0, CLK
-        mov osr, y
-        out DATA                ; parity: bit 0 of Y
-        wait 1, CLK
+        jmp crcok, spzero       ; parity: what the CRC holds
+        pin high, DATA
+        jmp spar
+spzero: pin low, DATA
+spar:   wait 1, CLK
         wait 0, CLK
         pin high, DATA          ; the stop bit
         wait 1, CLK

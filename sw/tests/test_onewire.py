@@ -1,3 +1,4 @@
+import random
 from pathlib import Path
 
 import pytest
@@ -6,7 +7,7 @@ from bus_models import OneWireBus, OneWireDevice, onewire_crc, set_uio_in, uio_d
 from pemu import onewire
 from pemu.asm import assemble
 from pemu.emu import Emu
-from pemu.onewire import OneWire
+from pemu.onewire import CrcError, OneWire
 
 SOURCE = (Path(__file__).resolve().parent.parent / "programs" / "onewire.s").read_text()
 DQ = 0  # uio bit, as in onewire.s
@@ -59,8 +60,53 @@ def test_read_rom(hold_us):
     bus = OneWire(bench.transact)
     assert bus.reset()
     bus.write(b"\x33")
-    rom = bus.read(8)
+    rom = bus.read(8, crc=True)
     assert rom == device.rom == bytes.fromhex("021cb801000000a2")
+
+
+def test_a_rom_with_a_bad_crc_is_caught_on_the_chip():
+    device = OneWireDevice(0x1234)
+    device.rom = device.rom[:7] + bytes([device.rom[7] ^ 0x10])
+    bus = OneWire(Bench(device).transact)
+    assert bus.reset()
+    bus.write(b"\x33")
+    with pytest.raises(CrcError):
+        bus.read(8, crc=True)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_chip_checks_the_scratchpad_crc(seed):
+    # The CRC unit against the 1-Wire CRC8 on random data, and on data with
+    # one bit wrong: every one of the 72 bits read counts.
+    rng = random.Random(seed)
+    device = OneWireDevice(0x1234)
+    bench = Bench(device)
+    bus = OneWire(bench.transact)
+    data = bytes(rng.randrange(256) for _ in range(8))
+    assert bus.reset()
+    bus.write(b"\xcc\x4e" + data)  # SKIP ROM, WRITE SCRATCHPAD
+    assert bus.reset()
+    bus.write(b"\xcc\xbe")  # SKIP ROM, READ SCRATCHPAD
+    assert bus.read(9, crc=True) == data + bytes([onewire.crc8(data)])
+    device.flip = rng.randrange(72)
+    assert bus.reset()
+    bus.write(b"\xcc\xbe")
+    with pytest.raises(CrcError):
+        bus.read(9, crc=True)
+
+
+def test_crc_replies():
+    # The first reply means nothing (here it covers the reset and the command
+    # byte); a good CRC answers 0, a bad one 0x80.
+    device = OneWireDevice(0x1234)
+    device.scratchpad[:] = b"12345678"
+    bench = Bench(device)
+    read = onewire.CRC + onewire.touch(0xFF) * 9 + onewire.CRC
+    reply = bench.transact(onewire.RESET + onewire.touch(0xCC) + onewire.touch(0xBE) + read, 14)
+    assert reply[3] != 0 and reply[-1] == 0
+    device.flip = 70
+    reply = bench.transact(onewire.RESET + onewire.touch(0xCC) + onewire.touch(0xBE) + read, 14)
+    assert reply[-1] == 0x80
 
 
 def test_write_and_read_the_scratchpad():

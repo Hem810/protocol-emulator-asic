@@ -446,7 +446,8 @@ class OneWireDevice:
     After a reset it waits `wait_us` and then pulls low for `low_us` (the
     presence pulse; the standard allows 15-60 and 60-240). To send a 0 it holds
     the bus low for `hold_us` from the master's falling edge; the standard
-    promises at least 15.
+    promises at least 15. `flip` is the index of a bit it sends wrong, as noise
+    on the bus would, in the next READ SCRATCHPAD (0-71: the data, then the CRC).
     """
 
     def __init__(self, serial: int, family: int = 0x28, wait_us: float = 30, low_us: float = 120, hold_us: float = 30):
@@ -454,6 +455,7 @@ class OneWireDevice:
         self.rom = body + bytes([onewire_crc(body)])
         self.wait_us, self.low_us, self.hold_us = wait_us, low_us, hold_us
         self.scratchpad = bytearray(8)
+        self.flip: int | None = None
         self.commands: list[int] = []  # ROM and function command bytes received
         self._session = None
         self._want = None  # what the session waits for: "recv", ("send", bit), or None when idle
@@ -517,7 +519,11 @@ class OneWireDevice:
             for i in range(8):
                 self.scratchpad[i] = yield from self._recv(8)
         elif function == 0xBE:
-            yield from self._send(bytes(self.scratchpad) + bytes([onewire_crc(self.scratchpad)]))
+            data = bytearray(self.scratchpad + bytes([onewire_crc(self.scratchpad)]))
+            if self.flip is not None:
+                data[self.flip // 8] ^= 1 << (self.flip % 8)
+                self.flip = None
+            yield from self._send(bytes(data))
 
 
 class OneWireBus:
