@@ -19,6 +19,26 @@ def set_uio_in(emu: Emu, bit: int, level: int) -> None:
     emu.uio_in = (emu.uio_in & ~(1 << bit)) | (level << bit)
 
 
+class PulledUp:
+    """An open-drain line with a pull-up: low while anything pulls it, and
+    after it is let go, low for `rise_ticks` more ticks while the pull-up
+    charges the line, then high.
+
+    `level(pulled)` is what the line reads this tick if it is pulled or not;
+    `commit(pulled)` ends the tick. A line starts high.
+    """
+
+    def __init__(self, rise_ticks: int = 0):
+        self.rise_ticks = rise_ticks
+        self._released = rise_ticks  # ticks since the line was let go
+
+    def level(self, pulled: bool) -> int:
+        return int(not pulled and self._released + 1 > self.rise_ticks)
+
+    def commit(self, pulled: bool) -> None:
+        self._released = 0 if pulled else self._released + 1
+
+
 class SpiTarget:
     """MSB-first SPI target in any of the four modes.
 
@@ -536,38 +556,46 @@ class OneWireBus:
     it ends; a slot is low for 1-15 us (a 1, or a read) or 60-120 us (a 0),
     slots start at least 60 us apart, and the bus is high for at least 1 us
     between them.
+
+    A released bus takes `rise_us` to rise: the pull-up charging the cable and
+    the devices on it (4.7k and 1 nF reach the 0.7 x Vdd that counts as high
+    in about 5.7 us). It reads low until then, the time it is low counts it,
+    and the devices see the end of a reset pulse only then.
     """
 
-    def __init__(self, *devices: OneWireDevice, tick_us: float):
-        self.devices, self.tick_us = devices, tick_us
+    def __init__(self, *devices: OneWireDevice, tick_us: float, rise_us: float = 2.5):
+        self.devices, self.tick_us, self.rise_us = devices, tick_us, rise_us
         self.now, self._ticks = 0.0, 0  # now is ticks * tick_us, so that 0.2 us ticks do not drift
         self.resets = 0
         self._master_low = False
-        self._fell = self._rose = 0.0
+        self._fell = 0.0
+        self._high_at = -1e9  # when the bus last rose to high, or will
+        self._was_pulled = False
         self._next_slot = 0.0  # earliest time the next slot may start
 
+    def _pulled(self) -> bool:
+        return self._master_low or any(d.holding(self.now) for d in self.devices)
+
     def level(self) -> int:
-        if self._master_low or any(d.holding(self.now) for d in self.devices):
-            return 0
-        return 1
+        return int(not self._pulled() and self.now >= self._high_at - 1e-9)
 
     def step(self, master_low: bool) -> None:
         now = self.now
         if master_low and not self._master_low:
-            assert now - self._rose >= 1, "the bus must be high for 1 us between slots"
+            high = now - self._high_at
+            assert high >= 1, f"the bus must be high for 1 us between slots ({high:.1f} us)"
             assert now >= self._next_slot, f"slot starts {self._next_slot - now:.0f} us too early"
             self._fell = now
             for d in self.devices:
                 d.on_fall(now)
         elif self._master_low and not master_low:
-            low = now - self._fell
-            self._rose = now
+            low = now + self.rise_us - self._fell
             if low >= 480:
                 assert low <= 960, f"reset pulse of {low:.0f} us is longer than 960"
                 self.resets += 1
-                self._next_slot = now + 480
+                self._next_slot = now + self.rise_us + 480
                 for d in self.devices:
-                    d.on_reset(now)
+                    d.on_reset(now + self.rise_us)
             else:
                 if 1 <= low <= 15:
                     written = 1
@@ -579,6 +607,10 @@ class OneWireBus:
                 for d in self.devices:
                     d.on_slot(written)
         self._master_low = master_low
+        pulled = self._pulled()  # for the coming tick
+        if self._was_pulled and not pulled:
+            self._high_at = now + self.rise_us
+        self._was_pulled = pulled
         self._ticks += 1
         self.now = self._ticks * self.tick_us
 
@@ -1003,18 +1035,22 @@ class UsbDevice:
     Endpoint 0 answers GET_DESCRIPTOR (device and configuration), SET_ADDRESS
     and SET_CONFIGURATION, NAKing the first `naks` INs of each data stage.
     Faults: the next `unstuffed` data packets go out without bit stuffing, and
-    the next `bad_crc` with a wrong CRC.
+    the next `bad_crc` with a wrong CRC. With `unplug`, the device is pulled
+    out during the EOP of the next packet it sends: from then on it neither
+    drives nor listens, and the host's pull-downs hold the bus in SE0.
     Endpoint 1 sends the reports queued in `reports`, and NAKs when there are
     none. `log` lists every packet on the bus.
     """
 
     def __init__(self, tick_ns: float, bit_ns: float = USB_LS_BIT_NS, rate: float = 1.0, jitter_ns: float = 0.0,
                  response_bits: float = 4.0, naks: int = 0, reports=(), seed: int = 0,
-                 unstuffed: int = 0, bad_crc: int = 0):
+                 unstuffed: int = 0, bad_crc: int = 0, unplug: bool = False):
         self.tick_ns, self.bit_ns = tick_ns, bit_ns
         self.rate, self.jitter_ns, self.response_bits = rate, jitter_ns, response_bits
         self.naks = naks
         self.unstuffed, self.bad_crc = unstuffed, bad_crc
+        self.unplug = unplug
+        self.unplugged_at = None  # ns
         self.reports = list(reports)
         self.descriptors = {1: USB_DEVICE_DESCRIPTOR, 2: USB_CONFIG_DESCRIPTOR}
         self.address = 0
@@ -1058,10 +1094,14 @@ class UsbDevice:
                 self._after_tx = None
         return self._drive
 
+    def _gone(self) -> bool:
+        return self.unplugged_at is not None and self.now >= self.unplugged_at - 1e-6
+
     def _levels(self, host) -> tuple[int, int]:
         dev = self._device_drive()
-        dp = host[0] if host[0] is not None else (dev[0] if dev else 0)
-        dm = host[1] if host[1] is not None else (dev[1] if dev else 1)
+        idle = (0, 0) if self._gone() else (0, 1)  # the pull-downs alone, or the device's pull-up on D-
+        dp = host[0] if host[0] is not None else (dev[0] if dev else idle[0])
+        dm = host[1] if host[1] is not None else (dev[1] if dev else idle[1])
         return dp, dm
 
     def lines(self) -> tuple[int, int]:
@@ -1071,7 +1111,7 @@ class UsbDevice:
         self._host = (dp, dm)
         if self._device_drive() is not None:
             assert dp is None and dm is None, f"{self.now:.0f} ns: the host drives the bus while the device is sending"
-        elif not self._tx:  # (while an answer waits to start, the host must stay quiet too)
+        elif not self._tx and not self._gone():  # (while an answer waits to start, the host must stay quiet too)
             self._receive(*self._levels(self._host))
         self._ticks += 1
         self.now = self._ticks * self.tick_ns
@@ -1285,6 +1325,13 @@ class UsbDevice:
                 jitter = self._rng.uniform(-self.jitter_ns, self.jitter_ns)
                 schedule.append((start + n * bit_ns + jitter, level))
         end = start + len(stuffed) * bit_ns
+        if self.unplug:  # half way through the EOP
+            self.unplug, self.unplugged_at = False, end + bit_ns
+            self._tx = schedule + [(end, (0, 0)), (end + bit_ns, None)]
+            self._after_tx = None
+            self.log.append("unplugged")
+            self._state = _J
+            return
         schedule += [(end, (0, 0)), (end + 2 * bit_ns, (0, 1)), (end + 3 * bit_ns, None)]
         self._tx = schedule
         self._after_tx = ("handshake" if payload is not None else None, end + 2 * bit_ns)

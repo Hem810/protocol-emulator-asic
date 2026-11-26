@@ -16,7 +16,8 @@ written, so the gaps show, and then fixes what was found:
 - **v4** (`sw/pemu/isa.py`) answers what USB found: a timed wait for a change, the bit it
   found, and a CRC unit (see "v4: what USB asked for" below). It was then frozen, and CAN was
   written against it unchanged (see "v4, frozen: CAN"). The PS/2 host and the 1-Wire
-  controller were then rewritten to use the CRC unit (see "v4 in two older programs").
+  controller were then rewritten to use the CRC unit (see "v4 in two older programs"), and
+  the USB host and 1-Wire controller made more robust (see "Robustness, after the review of v4").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -293,7 +294,8 @@ frame.
 
 The bus master: one open-drain line, time slots of about 60 us, a 480 us reset. With 2 us ticks
 a slot is a chain of instructions with delays: low for 6 us, the bit until 62 us, read at
-14 us. The reset and its 480 us recovery are count-down loops. There is no no-op instruction,
+14 us, then (since a bus model with a rise time, below) 10 us of recovery. The reset and its
+480 us recovery are count-down loops. There is no no-op instruction,
 so a pause is `mov y, y` with a delay.
 
 *Host protocol:* a reset command, and a touch command that writes 1 to 8 bits and reads the bus
@@ -303,7 +305,7 @@ direction to follow. `sw/pemu/onewire.py` does the search, the byte reads and wr
 CRC. The search found five devices whose ROMs differ in the lowest and highest bits.
 
 *What it costs:* a ROM search is two host round trips per ROM bit, 128 per device. The bus is
-slow (68 us a bit), so the host link is not what limits it. There is no strong pull-up for
+slow (72 us a bit), so the host link is not what limits it. There is no strong pull-up for
 devices powered from the bus, and no overdrive speed.
 
 ### PS/2
@@ -512,7 +514,7 @@ else; every v3 program runs on v4 unchanged.
 
 | | USB host on v3 | USB host on v4 |
 | --- | --- | --- |
-| Instructions | 145 (five blocks) | 125 (four blocks) |
+| Instructions | 145 (five blocks) | 125 (four blocks; 127 with the EOP wait bounded, below) |
 | ...of which the receiver | 86 | 55 |
 | Receive loop | two copies (line at J, line at K), 9 polls each | one loop for both |
 | Ticks a bit | 16 | 32 (at no cost in instructions) |
@@ -685,6 +687,45 @@ To fit the command in one block, two things changed:
 The touch command's bit count moved up a bit, to make room for the new command
 (`(n - 1) << 2`). The ROM search still checks its CRC on the host: the bits it writes go
 into the CRC as well as the ones it reads.
+
+## Robustness, after the review of v4
+
+Three fixes from reading the programs again and from giving the bus models more physics. None
+touches the instruction set.
+
+*USB: a device unplugged.* At the end of a packet `usb_host.s` waited for the J after the EOP
+with `wait 1, DM`, which has no limit. Unplugging a device leaves both lines to the host's
+pull-downs, an SE0 that never ends, so the program would hang there. It now counts: 128 tries of
+two ticks, 8 bit times, and then flag 3, no handshake, and back to waiting for commands. The
+host driver raises an error on flag 3. The device model can be unplugged during the EOP of its
+next packet; with the old program the test never finishes. A `watch` was the first idea, but
+it takes its pin's level on its first tick, so a J that came in the two ticks between two
+watches would be missed; a counted `jmp pin` loop has no gap. The bit-stuffing error path now
+waits for the SE0 and then falls into the same bounded wait. It used to go straight back to
+idle with no handshake; now it passes `jmp crcok` on the way, so it clears the CRC first
+(`crc zero`), or a damaged packet whose CRC happened to look good up to the error would be
+acknowledged. To give a mutant without the `crc zero` something to fail on, a search over
+random payloads sent without stuffing found such a packet (6 bytes; about one payload in 65,000
+qualifies), and a test sends it. 125 instructions to 127, still four blocks.
+
+One wait is still unbounded: after a stuffing error the program waits for an SE0, so a bus
+that stopped in J or K mid-packet would hold it. That needs a device that stops sending without
+an EOP.
+
+*1-Wire: a bus slow to rise.* The bus model's line rose at once. With a rise time, the
+controller's recovery of 6 us after a slot fails once the bus takes more than 5 us to reach
+high (4.7k and about 1 nF of cable and devices): the next slot starts before the bus has been
+high for the 1 us the standard asks. One delay field more gives 10 us, Maxim's recommended
+recovery, and a slot of 72 us. It now works up to 8 us of rise, where the read at 14 us of a 1
+released at 6 us becomes the limit. A test runs a ROM search and a read on such a bus. The rise
+time also lengthens a presence pulse as the master sees it, which let a mutant that looked for
+presence 10 us late get past the tests; the presence tests now run on a bus that rises at once
+too, where the shortest pulse ends soonest.
+
+*I2C: the same rise time, nothing found.* Both I2C programs, given lines as slow as the
+specification allows and slower (up to 8 us in standard mode), pass with the bus timing checked
+at the level that reads high. Each high phase starts with `wait 1, SCL`, the wait that also
+handles clock stretching, so a slow rise stretches the clock instead of shortening it.
 
 ## Still open
 

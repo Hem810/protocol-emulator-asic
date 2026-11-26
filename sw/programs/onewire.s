@@ -9,8 +9,9 @@
 ;           pulse.
 ;
 ;   touch   two bytes: (n - 1) << 2 for n = 1-8 bits, then the bits, first in
-;           bit 0. Each bit is one 68 us time slot: low for 6 us, then the bit
-;           (released for a 1, held low for a 0) until 62 us, read at 14 us.
+;           bit 0. Each bit is one 72 us time slot: low for 6 us, then the bit
+;           (released for a 1, held low for a 0) until 62 us, read at 14 us,
+;           then 10 us of recovery, for a bus that is slow to rise.
 ;           Writing a 1 is the same slot as reading, so to read, write ones.
 ;           Reply: one byte, with the n bits read in its top n bits, the first
 ;           at bit 8 - n.
@@ -45,7 +46,7 @@ bit:    pin low, DQ       [2]   ; 0 us: start the slot
         in DQ             [7]   ; 14 us: read the bus (and feed the CRC)
         mov y, y          [7]   ; (a mov to itself is a pause)
         mov y, y          [7]
-        pin high, DQ      [1]   ; 62 us: release, then recover
+        pin high, DQ      [3]   ; 62 us: release, then recover for 10 us
         jmp xdec, bit
         push
         jmp next

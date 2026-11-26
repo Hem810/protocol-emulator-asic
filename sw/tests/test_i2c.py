@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from bus_models import I2cTarget, set_uio_in, uio_drive
+from bus_models import I2cTarget, PulledUp, set_uio_in, uio_drive
 from pemu.asm import assemble
 from pemu.emu import Emu
 
@@ -20,6 +20,9 @@ ADDR = 0x50
 WRITE, READ = ADDR << 1, (ADDR << 1) | 1
 
 # Minimum times in microseconds, from the I2C specification.
+# The longest rise time it allows, 30% to 70% of the supply, is 1 us in standard mode and 0.3 us
+# in fast mode. An RC line takes 1.42 times that from a let go to the 0.7 x Vdd that reads high.
+RISE_US = {"standard": 1.42, "fast": 0.43}
 TIMING = {
     "standard": dict(high=4.0, low=4.7, hd_sta=4.0, su_sta=4.7, su_sto=4.0, buf=4.7, su_dat=0.25),
     "fast": dict(high=0.6, low=1.3, hd_sta=0.6, su_sta=0.6, su_sto=0.6, buf=1.3, su_dat=0.1),
@@ -27,22 +30,28 @@ TIMING = {
 
 
 class Bench:
-    def __init__(self, target: I2cTarget, source: str = SOURCE):
+    def __init__(self, target: I2cTarget, source: str = SOURCE, rise_us: float = 0.0):
         self.emu = Emu(assemble(source))
         self.target = target
         self.trace: list[tuple[int, int]] = []  # (scl, sda) after every tick
         self.rx = bytearray()
         self.scl = self.sda = 1
         self.tick_us = self.emu.prog.clkdiv / 50  # 50 MHz clock
+        rise = math.ceil(rise_us / self.tick_us - 1e-9)
+        self.lines = (PulledUp(rise), PulledUp(rise))
 
-    def _bus(self) -> tuple[int, int]:
-        """Wired-AND of the controller and the target, with pull-ups."""
-        levels = []
+    def _pulled(self) -> tuple[bool, bool]:
+        """Wired-AND of the controller and the target."""
+        pulled = []
         for bit, target_low in ((SCL, self.target.scl_low), (SDA, self.target.sda_low)):
             drive = uio_drive(self.emu, bit)
             assert drive != 1, "an I2C controller must never drive a line high"
-            levels.append(0 if drive == 0 or target_low else 1)
-        return levels[0], levels[1]
+            pulled.append(drive == 0 or target_low)
+        return pulled[0], pulled[1]
+
+    def _bus(self) -> tuple[int, int]:
+        scl, sda = (line.level(pulled) for line, pulled in zip(self.lines, self._pulled()))
+        return scl, sda
 
     def tick(self) -> None:
         set_uio_in(self.emu, SCL, self.scl)
@@ -52,6 +61,8 @@ class Bench:
         assert self.emu.uio_oe & other_pins == 0 and self.emu.uo_out == 0, "only SCL and SDA may be used"
         self.target.step(*self._bus())
         self.scl, self.sda = self._bus()  # includes the target's reaction
+        for line, pulled in zip(self.lines, self._pulled()):
+            line.commit(pulled)
         self.trace.append((self.scl, self.sda))
         self.rx += self.emu.host_read()
 
@@ -208,3 +219,17 @@ def test_i2c_clock_stretching(stretch):
     assert result == [(WRITE, 0), (0x05, 0), (READ, 0), (0xC3, 1)]
     assert bench.target.events[-1] == "stop"
     check_timing(bench.trace, bench.tick_us)
+
+
+@pytest.mark.parametrize("mode", ["standard", "fast"])
+def test_i2c_with_the_slowest_rise_the_standard_allows(mode):
+    # SCL's high time counts from when it reads high (the `wait 1, SCL` that
+    # also waits out clock stretching), so a slow rise stretches the clock
+    # instead of shortening the high time.
+    source = SOURCE if mode == "standard" else SOURCE.replace(".clkdiv 50", ".clkdiv 13")
+    bench = Bench(I2cTarget(ADDR, stretch=3), source, rise_us=RISE_US[mode])
+    bench.target.mem[0x20:0x23] = b"\x11\xa5\x00"
+    result = bench.transfer(REGISTER_READ)
+    assert result == [(WRITE, 0), (0x20, 0), (READ, 0), (0x11, 0), (0xA5, 0), (0x00, 1)]
+    assert bench.target.events[-1] == "stop"
+    check_timing(bench.trace, bench.tick_us, mode)

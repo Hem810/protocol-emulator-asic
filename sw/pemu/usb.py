@@ -22,14 +22,15 @@ Commands (one byte, then any operands):
     0x00            keep-alive: an EOP on its own
     0x01 n bytes    send a packet: SYNC, the n bytes, EOP
     0x02            receive the reply. Flag 0: a packet arrived; flag 1: none
-                    came within 16 bit times; flag 2: bit-stuffing error
+                    came within 16 bit times; flag 2: bit-stuffing error;
+                    flag 3: the bus stayed in SE0 after it (the device has gone)
     0x04 pid        send this handshake if the reply was a data packet, else
                     drop it
     0x08            drive SE0 (a bus reset) until the next command
 """
 
 CMD_KEEP_ALIVE, CMD_PACKET, CMD_RECEIVE, CMD_HANDSHAKE, CMD_RESET = 0x00, 0x01, 0x02, 0x04, 0x08
-FLAG_PACKET, FLAG_TIMEOUT, FLAG_STUFFING = 0b001, 0b010, 0b100
+FLAG_PACKET, FLAG_TIMEOUT, FLAG_STUFFING, FLAG_GONE = 0b0001, 0b0010, 0b0100, 0b1000
 SYNC = 0x80
 MAX_PACKET = 8  # bytes of data in a low-speed packet
 
@@ -173,6 +174,8 @@ class UsbHost:
 
     def _reply(self, commands: bytes):
         reply, flags = yield commands
+        if flags & FLAG_GONE:
+            raise UsbError("the bus stayed in SE0 after a reply: the device has gone")
         if flags & FLAG_STUFFING:
             raise UsbError(f"bit-stuffing error in a reply ({reply.hex()})")
         if flags & FLAG_TIMEOUT:

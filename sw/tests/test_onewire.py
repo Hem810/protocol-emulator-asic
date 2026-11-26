@@ -15,9 +15,9 @@ TICK_US = 2.0
 
 
 class Bench:
-    def __init__(self, *devices: OneWireDevice):
+    def __init__(self, *devices: OneWireDevice, rise_us: float = 2.5):
         self.emu = Emu(assemble(SOURCE))
-        self.bus = OneWireBus(*devices, tick_us=TICK_US)
+        self.bus = OneWireBus(*devices, tick_us=TICK_US, rise_us=rise_us)
         self.commands = 0  # host transactions
 
     def tick(self) -> None:
@@ -42,9 +42,10 @@ def test_crc_matches_the_maxim_example():
     assert onewire.crc8(rom) == onewire_crc(rom) == 0xA2
 
 
+@pytest.mark.parametrize("rise_us", [0, 8])  # a bus that rises at once ends the shortest pulse soonest
 @pytest.mark.parametrize("wait_us, low_us", [(15, 60), (60, 240), (30, 120)])
-def test_presence_at_the_limits_of_the_standard(wait_us, low_us):
-    bench = Bench(OneWireDevice(1, wait_us=wait_us, low_us=low_us))
+def test_presence_at_the_limits_of_the_standard(wait_us, low_us, rise_us):
+    bench = Bench(OneWireDevice(1, wait_us=wait_us, low_us=low_us), rise_us=rise_us)
     assert OneWire(bench.transact).reset()
 
 
@@ -145,6 +146,20 @@ def test_search_finds_every_device():
     assert len(found) == len(devices)
 
 
+@pytest.mark.parametrize("rise_us", [0, 8])
+def test_a_bus_that_is_slow_to_rise(rise_us):
+    # 8 us is about 4.7k and 1.4 nF, a long cable. A 1 is let go at 6 us and
+    # read at 14, and the 10 us of recovery leaves the bus high for 2 us
+    # between slots; the 6 us it had before failed beyond 5 us.
+    devices = [OneWireDevice(s, hold_us=15) for s in (0x0001, 0x8003)]
+    bench = Bench(*devices, rise_us=rise_us)
+    bus = OneWire(bench.transact)
+    assert sorted(bus.search()) == sorted(d.rom for d in devices)
+    assert bus.reset()
+    bus.write(b"\x55" + devices[1].rom + b"\xbe")  # MATCH ROM, READ SCRATCHPAD
+    assert bus.read(9, crc=True)[:8] == bytes(devices[1].scratchpad)
+
+
 def test_search_with_one_device_and_with_none():
     device = OneWireDevice(0x5A5A)
     assert OneWire(Bench(device).transact).search() == [device.rom]
@@ -165,4 +180,4 @@ def test_slot_timing():
             (lows if level == 0 else highs).append(run * TICK_US)
             level, run = now, 1
     assert lows == [62, 6], "a 0 is low for 62 us, a 1 for 6 us"
-    assert highs[1] == 6, "6 us of recovery between slots (highs[0] is the idle bus before them)"
+    assert highs[1] == 10, "10 us of recovery between slots (highs[0] is the idle bus before them)"

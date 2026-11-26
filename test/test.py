@@ -556,6 +556,12 @@ async def test_usb_host(dut):
     assert await usb.drive_async(host_.get_descriptor(0, usb.DESC_DEVICE, 18), exchange) == USB_DEVICE_DESCRIPTOR
     await usb.drive_async(host_.set_address(0, 9), exchange)
     assert device.address == 9 and device.missed_handshakes == 0
+    device.unplug = True  # during the EOP of its next packet, a NAK: the bus stays in SE0
+    try:
+        await usb.drive_async(host_.interrupt_in(9, 1), exchange)
+        raise AssertionError("an unplugged device was not reported")
+    except usb.UsbError as error:
+        assert "gone" in str(error)
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")

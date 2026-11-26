@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 302" width="760" height="302" role="img" aria-label="Timing diagram of D+ over three bits. A watch window spans 10 ticks either side of each expected boundary. A change 3 ticks early gives a 0 and restarts the timing; no change gives a 1; a change 3 ticks late gives a 0.">
+<style>
+  svg { --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --ink3:#8a8984; --grid:#e4e3df;
+        --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --ink3:#8f8e88; --grid:#33322f;
+          --line:#4a4945; --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --box:#252523; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }
+  .t2 { fill: var(--ink2); } .t3 { fill: var(--ink3); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .title { font-size: 15px; font-weight: 600; }
+  .lbl { font-size: 12px; } .sm { font-size: 11px; } .xs { font-size: 10px; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1; }
+</style>
+<rect width="760" height="302" rx="8" fill="var(--surface)"/>
+<text x="24" y="32" class="title">How usb_host.s receives a bit: one watch per expected boundary</text>
+<text x="24" y="52" class="sm t2">A bit is 32 ticks at 48 MHz. Each watch on D+ runs from 10 ticks before the boundary it expects to 10 after.</text>
+<rect x="184.4" y="74" width="109.2" height="74" fill="var(--s1)" fill-opacity="0.10"/>
+<rect x="184.4" y="74" width="41.6" height="74" fill="var(--s1)" fill-opacity="0.16"/>
+<line x1="236.4" x2="236.4" y1="70" y2="152" stroke="var(--ink3)" stroke-dasharray="3 3"/>
+<text x="236.4" y="166" class="xs t3" text-anchor="middle">b</text>
+<rect x="335.2" y="74" width="109.2" height="74" fill="var(--s1)" fill-opacity="0.10"/>
+<rect x="335.2" y="74" width="109.2" height="74" fill="var(--s1)" fill-opacity="0.16"/>
+<line x1="387.2" x2="387.2" y1="70" y2="152" stroke="var(--ink3)" stroke-dasharray="3 3"/>
+<text x="387.2" y="166" class="xs t3" text-anchor="middle">b</text>
+<rect x="501.6" y="74" width="109.2" height="74" fill="var(--s1)" fill-opacity="0.10"/>
+<rect x="501.6" y="74" width="72.8" height="74" fill="var(--s1)" fill-opacity="0.16"/>
+<line x1="553.6" x2="553.6" y1="70" y2="152" stroke="var(--ink3)" stroke-dasharray="3 3"/>
+<text x="553.6" y="166" class="xs t3" text-anchor="middle">b</text>
+<path d="M49.2,92 L220.8,92 L220.8,132 L569.2,132 L569.2,92 L735.6,92" fill="none" stroke="var(--ink)" stroke-width="2"/>
+<text x="41.2" y="116.0" class="lbl" text-anchor="end">D+</text>
+<circle cx="220.8" cy="112.0" r="4" fill="var(--s2)"/>
+<circle cx="569.2" cy="112.0" r="4" fill="var(--s2)"/>
+<text x="220.8" y="190" class="lbl mono" text-anchor="middle" font-weight="600">0</text>
+<text x="220.8" y="208" class="xs t2" text-anchor="middle">the change, 3 ticks early,</text>
+<text x="220.8" y="222" class="xs t2" text-anchor="middle">ends the watch: in timeout</text>
+<text x="220.8" y="236" class="xs t2" text-anchor="middle">shifts in 0, and the next</text>
+<text x="220.8" y="250" class="xs t2" text-anchor="middle">boundary is d + 32</text>
+<text x="387.2" y="190" class="lbl mono" text-anchor="middle" font-weight="600">1</text>
+<text x="387.2" y="208" class="xs t2" text-anchor="middle">nothing by b + 10: the</text>
+<text x="387.2" y="222" class="xs t2" text-anchor="middle">watch gives up, and</text>
+<text x="387.2" y="236" class="xs t2" text-anchor="middle">in timeout shifts in 1;</text>
+<text x="387.2" y="250" class="xs t2" text-anchor="middle">timing carries on</text>
+<text x="569.2" y="190" class="lbl mono" text-anchor="middle" font-weight="600">0</text>
+<text x="569.2" y="208" class="xs t2" text-anchor="middle">a change 3 ticks late</text>
+<text x="569.2" y="222" class="xs t2" text-anchor="middle">is still inside the</text>
+<text x="569.2" y="236" class="xs t2" text-anchor="middle">window: 0, and timing</text>
+<text x="569.2" y="250" class="xs t2" text-anchor="middle">restarts from it</text>
+<rect x="24" y="274" width="14" height="10" fill="var(--s1)" fill-opacity="0.26"/>
+<text x="44" y="283" class="xs t2">the watch, while it runs</text>
+<rect x="184" y="274" width="14" height="10" fill="var(--s1)" fill-opacity="0.10"/>
+<text x="204" y="283" class="xs t2">the rest of its window</text>
+<circle cx="351" cy="279" r="4" fill="var(--s2)"/>
+<text x="361" y="283" class="xs t2">a change it saw</text>
+<line x1="472" x2="472" y1="272" y2="286" stroke="var(--ink3)" stroke-dasharray="3 3"/>
+<text x="480" y="283" class="xs t2">b: where it expects a boundary</text>
+</svg>

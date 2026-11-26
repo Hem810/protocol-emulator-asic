@@ -183,6 +183,22 @@ def test_a_bit_stuffing_error_is_flagged():
     assert device.missed_handshakes == 1
 
 
+def test_a_stuffing_error_is_not_acknowledged_even_with_a_good_crc_so_far():
+    # In these 6 bytes, sent without stuffing, the 7th 1 in a row comes just
+    # as the CRC of the bits before it is the value a good packet leaves
+    # (found by search). The chip must not acknowledge the packet all the same.
+    payload = bytes.fromhex("3dbe6efffa4a")
+    device = UsbDevice(TICK_NS, unstuffed=1)
+    device.descriptors[0x3F] = payload
+    host = Bench(device).host()
+    host.bus_reset()
+    host.setup(0, usb.setup_request(0x80, usb.GET_DESCRIPTOR, 0x3F00, 0, len(payload)))
+    with pytest.raises(usb.UsbError, match="bit-stuffing"):
+        host.transfer_in(0, 0)
+    assert host.transfer_in(0, 0) == (usb.DATA1, payload)
+    assert device.missed_handshakes == 1
+
+
 def test_a_bad_crc_is_not_acknowledged():
     # The chip checks the CRC before it answers, so the device sends the packet again.
     device = UsbDevice(TICK_NS, bad_crc=1)
@@ -194,3 +210,36 @@ def test_a_bad_crc_is_not_acknowledged():
         host.transfer_in(0, 0)
     assert host.transfer_in(0, 0) == (usb.DATA1, USB_DEVICE_DESCRIPTOR[:8])
     assert device.missed_handshakes == 1  # the damaged one
+
+
+@pytest.mark.parametrize("descriptor", [False, True])
+def test_a_device_unplugged_during_its_eop(descriptor):
+    # The pull-downs hold the bus in SE0, so the EOP never ends. The chip
+    # gives up on it within 8 bit times, sends no handshake, and says so.
+    device = UsbDevice(TICK_NS)
+    bench = Bench(device)
+    host = bench.host()
+    host.bus_reset()
+    if descriptor:  # a data packet, which would get a handshake
+        host.setup(0, usb.setup_request(0x80, usb.GET_DESCRIPTOR, 0x0100, 0, 18))
+    device.unplug = True
+    bench.emu.host_write(usb.packet(usb.token(usb.IN, 0, 0)) + usb.receive() + usb.handshake(usb.ACK))
+    while not bench.emu.flags & usb.FLAG_PACKET:
+        bench.tick()
+    waited = (device.now - device.unplugged_at) / device.bit_ns
+    assert waited <= 8, f"gave up {waited:.1f} bit times after the SE0 began"
+    reply, flags = bench.exchange(b"")
+    assert flags == usb.FLAG_PACKET | usb.FLAG_GONE
+    assert bench.emu.uio_oe & 0b11 == 0, "no handshake went out"
+    assert not bench.emu.tx_fifo, "the unused handshake was dropped"
+    assert host.transfer_in(0, 0) is None  # nothing there now
+
+
+def test_the_host_reports_an_unplugged_device():
+    device = UsbDevice(TICK_NS)
+    host = Bench(device).host()
+    host.bus_reset()
+    host.setup(0, usb.setup_request(0x80, usb.GET_DESCRIPTOR, 0x0100, 0, 18))
+    device.unplug = True
+    with pytest.raises(usb.UsbError, match="gone"):
+        host.transfer_in(0, 0)

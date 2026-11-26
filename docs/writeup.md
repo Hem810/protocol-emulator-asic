@@ -12,25 +12,21 @@ tiles.
   RP2040's PIO: a few instructions that move single bits between pins and shift registers,
   with exact timing, and FIFOs to the host.
 - **It is flexible.** The instruction set was designed by writing protocols against a software
-  model and fixing what got in the way. It was then frozen, and the rest were written against
-  it unchanged: SPI modes 1 to 3, JTAG, WS2812 LEDs, 1-Wire, PS/2 and SWD, then four engines
-  running at once, and a low-speed USB host that recovers the clock in software. None of them
-  needed a new instruction. USB did show where the instruction set was weakest: clock recovery
-  took most of its program, and it could not check a CRC. So v4 adds a timed wait for a change
-  and a CRC unit, and nothing else; every earlier program runs on it unchanged. v4 was then
-  frozen in turn, and CAN, the one suggested protocol left, was written against it unchanged.
-  The CRC unit then took over the PS/2 host's parity and the 1-Wire CRC8.
-- **What it runs:** fourteen programs, 587 instructions in all. UART both ways; SPI controller
+  model and fixing what got in the way. Then it was frozen, and SPI modes 1 to 3, JTAG, WS2812
+  LEDs, 1-Wire, PS/2, SWD, four engines at once and a low-speed USB host were written against
+  it with no new instruction. USB showed where it was weakest (clock recovery took most of the
+  program, and it could not check a CRC), so v4 adds a timed wait for a change and a CRC unit,
+  and nothing else. v4 was frozen in turn, and CAN, the one suggested protocol left, needed no
+  change either.
+- **What it runs:** fourteen programs, 589 instructions in all. UART both ways; SPI controller
   and target in all four modes; I2C controller (100 and 400 kHz) and target; a JTAG probe; a
   WS2812 driver; a 1-Wire controller with ROM search and the CRC8 checked on the chip; a PS/2
-  host; an SWD probe; a low-speed
-  USB host that enumerates a device; and a CAN node, as a transmitter and a receiver on two
-  engines. Up to four run at once, as long as they fit in the eight blocks of program memory.
+  host; an SWD probe; a low-speed USB host that enumerates a device; and a CAN node, as a
+  transmitter and a receiver on two engines. Up to four run at once, as long as they fit in the eight blocks of program memory.
 - **What four engines make possible:** every engine reads the pins as the chip drives them, so
   a controller and a target on two engines talk to each other with nothing outside but
-  pull-ups. The chip tests itself, and does it on real silicon too: two CAN transmitters on one
-  chip arbitrate with each other while a third engine receives. The host can load one engine
-  while the others run.
+  pull-ups, and two CAN transmitters arbitrate while a third engine receives: the chip can test
+  itself. The host can load one engine while the others run.
 - **How it is verified:** in layers, each checked against something written independently of
   it.
   - Protocol firmware runs against bus models written from the standards.
@@ -38,7 +34,7 @@ tiles.
     120,000 ticks of random programs with coverage targets.
   - The chip is tested end to end through its pins, on the RTL and on the gate-level netlist.
   - Three modules are proved formally.
-  - A mutation check breaks the design and the firmware 211 ways, and every break is caught.
+  - A mutation check breaks the design and the firmware 216 ways, and every break is caught.
 - **It passes the Tiny Tapeout flow:** GDS and precheck, timing at 50 MHz with 3.5 ns to spare
   at the slow corner, and all 29 end-to-end tests on the gate-level netlist (the CAN one was
   added since). It uses 63.8% of the area.
@@ -61,30 +57,7 @@ Everything here can be rerun from the repository: `make test`, `make formal`,
 
 ## 1. The chip
 
-```
-            SPI from the host (ui[5..7], uo[7])
-                         |
-                 +---------------+     register accesses, one per clock
-                 |  pemu_host    |----------------------------------+
-                 +---------------+                                  |
-                                                                    v
-   +-------------------------------- pemu_cluster ---------------------------------+
-   |  chip registers: CTRL (run bits), BLOCKS (who owns each block), PROG_ADDR/DATA |
-   |                                                                                |
-   |  program memory: 8 blocks x 32 instructions, one read port each,               |
-   |                  read by the engine that owns the block                        |
-   |                                                                                |
-   |  engine 0   engine 1   engine 2   engine 3      each with its own registers,   |
-   |                                                 TX and RX FIFO (4 bytes),      |
-   |                                                 4 flags, clock divider and     |
-   |                                                 settings                       |
-   |                                                                                |
-   |  pins: outputs OR-ed, open-drain pulls AND-ed, and every engine reads the pins |
-   |        as the chip drives them                                                 |
-   +--------------------------------------------------------------------------------+
-            |                    |                         |
-        ui[0..7] in        uo[0..6] out          uio[0..7] in / out / open drain
-```
+![Block diagram: pemu_host turns SPI into register accesses for pemu_cluster, which holds the chip registers, eight blocks of program memory, four engines and the shared pins.](images/chip.svg)
 
 - **Engines.** Each engine has two 8-bit scratch registers (X and Y), an input and an output
   shift register (ISR and OSR), a 16-bit CRC register, a TX FIFO from the host and an RX FIFO
@@ -214,7 +187,7 @@ written against an instruction set that was not changed for them.
 | PS/2 host, both ways | `ps2_host.s` | 63 (57 on v4, with parity from the CRC unit) | none |
 | SWD probe | `swd.s` | 23 | none |
 | Four programs at once | any | | none |
-| Low-speed USB host | `usb_host.s` | 145 on v3 (125 on v4) | none; it then showed what v4 should add |
+| Low-speed USB host | `usb_host.s` | 145 on v3 (127 on v4) | none; it then showed what v4 should add |
 | CAN node, on v4 | `can_tx.s` and `can_rx.s`, on two engines | 64 and 126 | none |
 
 Most of the work is done by the general features: side-set for clocks, open-drain pins, `jmp
@@ -249,13 +222,11 @@ round trip over SPI, so the chip has to answer it alone.
 `usb_host.s` does the bit level, the handshake and the CRC check. The host side
 (`sw/pemu/usb.py`) builds the packets, works out their CRCs, and runs control transfers.
 
-It was first written on v3, at 16 ticks a bit. It needed no new instruction, and it fits on one
-engine because the bus is half duplex. But it showed the limits clearly. It took 145
-instructions, five of the eight blocks, most of them clock recovery: a copy of the receive
-loop for each line state, J and K, each polling the other line with one `jmp pin` a tick. And
-it could not check a CRC before acknowledging, because there was no XOR, so a packet damaged
-on the wire was acknowledged and lost. Those two findings became v4 (section 2.3). On v4, at
-48 MHz a bit is 32 ticks:
+It was first written on v3, with no new instruction, on one engine (the bus is half duplex).
+It took 145 instructions, most of them clock recovery: a copy of the receive loop for each line
+state, J and K, polling the other line with one `jmp pin` a tick. With no XOR it could not
+check a CRC before acknowledging, so a packet damaged on the wire was acknowledged and lost.
+Those two findings became v4 (section 2.3). On v4, at 48 MHz, a bit is 32 ticks:
 
 - **Sending:** `jmp osr` per bit; a 0 toggles both lines, and Y counts 1s down to insert a
   stuffed 0 after six. The SYNC byte is made on the chip by shifting the 1 that D- reads back
@@ -268,12 +239,18 @@ on the wire was acknowledged and lost. Those two findings became v4 (section 2.3
   device's clock is fast), so the time between transitions can be off by 160 to 200 ns. That
   is more than the 95 ns a low-speed device may be off by, and more than the 152 ns a host must
   take from a device behind a hub.
+
+  ![Timing diagram of D+ over three bits: a watch window of 10 ticks either side of each expected boundary. A change 3 ticks early gives a 0 and restarts the timing; no change gives a 1; a change 3 ticks late gives a 0.](images/usb-receive.svg)
 - **The handshake:** a marker bit in the OSR shifts out after two received bytes, the SYNC and
   the PID, and there the CRC starts. At the EOP, `jmp crcok` decides: a data packet with a good
   CRC gets the queued ACK, and anything else, a handshake or a damaged packet, does not, so the
   device sends a damaged packet again. A test shows that.
+- **A device unplugged:** the host's pull-downs then hold the bus in SE0, so an EOP never
+  ends. The first v4 program waited for it with no limit and would have hung (found in a code
+  review, not by a test); it now gives up after 8 bit times and raises a flag, and the device
+  model can be unplugged to test that.
 
-The v4 program takes 125 instructions in four blocks; its receiver went from 86 instructions to
+The v4 program takes 127 instructions in four blocks; its receiver went from 86 instructions to
 55.
 
 ### CAN
@@ -312,13 +289,13 @@ The receiver resynchronises on both, with a wider window to absorb it.
 | --- | --- | --- | --- |
 | UART | transmit and receive | 115200 baud (16-bit divider: 300 baud up); receiver takes a sender 4% slow to 2% fast | a line decoder; the receiver against generated lines with glitches and bad stop bits |
 | SPI | controller and target | modes 0-3; target up to 4.2 MHz steady at 50 MHz | an SPI device model that checks setup and hold, and each other |
-| I2C | controller and target | 100 kHz and 400 kHz (controller), clock stretching, repeated START, reads and writes | an I2C memory model that checks bus timing, and each other |
+| I2C | controller and target | 100 kHz and 400 kHz (controller), clock stretching, repeated START, reads and writes, the slowest rise times allowed | an I2C memory model that checks bus timing, and each other |
 | JTAG | probe | IR and DR scans of any length, daisy chains | TAP models that follow the IEEE 1149.1 state machine |
 | WS2812 | driver | 1.2 us bits | an LED model that checks pulse widths |
-| 1-Wire | controller | reset, presence, bit and byte I/O, ROM search, CRC8 checked on the chip | devices on a bus model, one with noise |
+| 1-Wire | controller | reset, presence, bit and byte I/O, ROM search, CRC8 checked on the chip, a bus up to 8 us to rise | devices on a bus model with a rise time, one with noise |
 | PS/2 | host | both directions, parity, flow control | a keyboard model with line rise times |
 | SWD | probe | line reset, DPIDR, MEM-AP reads and writes, WAIT, FAULT, parity errors | a debug port model |
-| USB 1.1 low speed | host | enumeration, interrupt reports, NAKs, timeouts, bit stuffing both ways, clock and jitter tolerance, CRC checked on the chip | a device model with its own decoder and CRCs |
+| USB 1.1 low speed | host | enumeration, interrupt reports, NAKs, timeouts, bit stuffing both ways, clock and jitter tolerance, CRC checked on the chip, a device unplugged | a device model with its own decoder and CRCs |
 | CAN 2.0 | node (two engines) | 1 Mbit/s and 125 kbit/s; sends all four kinds of frame, receives standard data frames; arbitration both ways; a clock 1% off; bad CRC, stuff errors, error flags | CAN nodes modelled from the standard, which arbitrate and signal errors, and each other |
 
 Every program runs in the emulator, on the chip model, on the RTL in lockstep with the model,
@@ -327,7 +304,7 @@ and through the chip's pins end to end (on the gate-level netlist too).
 ## 5. What four engines make possible
 
 - **Several protocols at once.** In one test the USB host enumerates a device while UART out and
-  back and the LEDs run on the other three engines, with every block of program memory in use.
+  back and the LEDs run on the other three engines, with seven of the eight blocks in use.
   In another, UART TX, UART RX, an SPI controller and WS2812 LEDs run on four clock dividers at
   once.
 - **The chip tests itself.** Because engines read each other's outputs, the I2C controller and
@@ -358,8 +335,8 @@ and through the chip's pins end to end (on the gate-level netlist too).
 | The FIFO, the program memory, the SPI interface | reference models, proved equal for every input | `formal/run.py` |
 | All of the above | deliberately broken RTL and firmware | `test/mutation.py` |
 
-The tests: 439 software tests, 46 lockstep tests, 30 end-to-end tests, three formal proofs, and
-211 mutants. All of it uses open-source tools: Python, cocotb, Icarus Verilog, Verilator, Yosys
+The tests: 451 software tests, 46 lockstep tests, 30 end-to-end tests, three formal proofs, and
+216 mutants. All of it uses open-source tools: Python, cocotb, Icarus Verilog, Verilator, Yosys
 and Z3.
 
 ### 6.2 Bus models
@@ -370,7 +347,9 @@ SWD debug port, a USB device, CAN nodes. They work from line levels and time, kn
 firmware, and check the rules as well as the data: setup and hold times, I2C bus timing, LED
 pulse widths, USB turnaround gaps, and nobody driving a line the other end drives. Each model
 can also misbehave on purpose (stretch the clock, NAK, answer late, send a bad CRC, leave out
-bit stuffing), so the error paths are tested too.
+bit stuffing, be unplugged), so the error paths are tested too. The open-drain lines (I2C,
+1-Wire, PS/2) take time to rise after they are let go, as a pull-up charging a cable does.
+A model whose lines rise at once hides any program that reads a line it has just released.
 
 ### 6.3 The golden model and lockstep
 
@@ -422,12 +401,10 @@ being reloaded anyway, but the strobes are now gated with the reset and the proo
 ### 6.6 Testing the tests
 
 `test/mutation.py` makes one small change at a time to the RTL or a firmware program and runs
-the tests; a change that survives is a gap in the tests. There are 132 firmware mutants, 18 in
-the host interface and 59 in the engines and cluster, and all 209 are caught. The 13 mutants in
+the tests; a change that survives is a gap in the tests. There are 137 firmware mutants, 18 in
+the host interface and 59 in the engines and cluster, and all 214 are caught. The 13 mutants in
 the modules with formal properties are also run against the proofs alone, and all are caught.
-Two of those 13 no simulation test can see, which makes 211 in all. One v4 mutant survived
-because it changed nothing (a `watch` that took its pin's level on every tick, not only the
-first, which is the same thing, since any change ends it), and was replaced.
+Two of those 13 no simulation test can see, which makes 216 in all.
 
 ### 6.7 What the verification found
 
@@ -436,12 +413,13 @@ The layers earned their keep. Each of these was found by the process, not by rea
 | Found by | What |
 | --- | --- |
 | a bus model with line rise times | a real bug in the PS/2 host: it read back a line it had just released, so the parity was wrong |
+| a 1-Wire bus model with a rise time | the 1-Wire controller left 6 us between slots, which a bus slower to rise than 5 us (4.7k and about 1 nF) turns into less than the 1 us high the standard asks for; it now leaves 10, and works up to 8 us |
 | a USB device model with jitter | after a decoding error the USB host went back to waiting for commands while the device was still sending, so the next packet collided; it now waits for the end of the packet |
 | a CAN node model | three timing mistakes in the CAN programs: the receiver waited longer for an idle bus than the gap between two frames, so it could miss every frame on a busy bus; it resynchronised on late recessive edges during arbitration, and missed the next edge; and the transmitter could start its SOF a few ticks after another node's, out of step for the whole arbitration |
 | a formal proof | the host interface could make a register access on the first clock of a reset |
 | mutation | an instruction in `jtag.s` that did nothing |
 | mutation | a USB host driver that asked again for ever when the device kept resending a packet, because a repeat did not count as a retry; a mutant that never acknowledged hung the tests instead of failing them |
-| mutation | test gaps: an I2C model that only stretched the clock before ACKs, an SPI model that accepted MOSI changing on the sampling edge, no test reading an empty FIFO, I2C timing not checked while the target stretched the clock, a settings test that wrote the value already there, a USB model too lenient on the host's bit timing (twice: at 32 ticks a bit a tick is inside the per-transition limit, so the model now also checks pairs of transitions), no test of the USB timeout, no test of a `watch` at its longest timeout, and no CAN frame whose CRC ends in a stuff bit, no extended frame with a dominant SRR bit, and nothing starting a SOF while the CAN transmitter waited to |
+| mutation | gaps in the tests, each now closed: models too lenient (I2C stretching the clock only before ACKs, SPI accepting MOSI changing on the sampling edge, USB on the host's bit timing, twice), cases never reached (an empty FIFO read, the USB timeout, a `watch` at its longest timeout, a CAN CRC ending in a stuff bit, a dominant SRR bit, a SOF from another node while the CAN transmitter waits), I2C timing unchecked while the target stretched the clock, and a settings test that wrote the value already there |
 | end to end | a bus model whose timekeeping drifted when stepped in 0.2 us ticks |
 | the Tiny Tapeout flow | the write path to program memory, which fanned out to every word (section 7) |
 
@@ -453,8 +431,9 @@ The layers earned their keep. Each of these was found by the process, not by rea
   against the chip model in simulation.
 - The chip synchronises its inputs, so a program sees them two clocks late. The emulator does
   not model that; programs at one or two clocks per tick have to allow for it.
-- Only the PS/2, USB and CAN models give lines realistic timing (a rise time, jitter); the I2C and
-  1-Wire lines rise at once.
+- The USB and CAN lines are driven both ways and have jitter but no rise time; the open-drain
+  ones (I2C, 1-Wire, PS/2) have a rise time but are otherwise ideal: no ringing, no noise
+  except one 1-Wire bit flipped on purpose.
 
 ## 7. Getting it through the flow
 
@@ -471,6 +450,8 @@ with a 20 ns clock, precheck, and the end-to-end tests on the gate-level netlist
 | Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 |
 | Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% |
 
+![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns.](images/flow-results.svg)
+
 The first v3 run used 60.6% of the area, not the 44% that scaling v2 by its Yosys cell count
 predicted: about 16,000 cells were buffers. It also left slew, capacitance and antenna
 warnings, and they all traced to one place. Each bit of an instruction being written drove an
@@ -486,12 +467,11 @@ covers the one case where the difference could show, and a formal proof covers a
 The next run had no antenna violation and 2 slew warnings instead of 22. Setup slack went from
 2.1 ns to 5.1 ns, about 4,000 cells were saved, and the build was an hour shorter.
 
-Fourteen capacitance warnings remain, on wires that have to cross the die: the shared
-program-write registers going out to the eight blocks, and the bus write data going to every
-engine. Each is a small buffer driving 8 to 17 loads, at most 25% over the limit. Timing is
-computed with the real loads and passes. LibreLane's repair step after global routing was
-tried and did not clear them, because they only show after detailed routing. They stay as
-warnings, which the precheck accepts.
+Fourteen capacitance warnings remain, on wires that must cross the die (the program-write
+registers going out to the eight blocks, the bus write data going to every engine): small
+buffers driving 8 to 17 loads, at most 25% over the limit. Timing is computed with the real
+loads and passes, and the precheck accepts the warnings. LibreLane's repair step after global
+routing did not clear them, since they appear only after detailed routing.
 
 v4 adds about 65 flip-flops per engine (the CRC register, the `watch` count and the five new
 settings). It came out at 16% more cells than v3 with the USB host but only 7% more area,
@@ -549,7 +529,12 @@ the sessions show that rule catching real errors:
 - **Tests weaker than they looked.** Mutation testing found that its USB device model was too
   lenient, and that no test pinned down the USB timeout. Both were fixed, and the mutants are
   now caught. On v4 it found the device model too lenient again, a `watch` timeout no test
-  reached, and a retry loop in its own USB driver that never gave up.
+  reached, and a retry loop in its own USB driver that never gave up. Its I2C and 1-Wire bus
+  models let lines rise at once; given a rise time, they showed that its 1-Wire controller left
+  too little time between slots for a bus slow to rise.
+- **Stale statements.** After v4 its documents and a test comment still said the USB host took
+  five blocks of program memory, a v3 figure; it is four. Reading them again found it, and the
+  test now checks the real number.
 - **Tool surprises.** Yosys turned the first version of the held-write memory into a
   transparent read port, which put the memory read on the fetch path. Synthesis showed this
   through the longest path, and the design was changed to avoid it.

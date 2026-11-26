@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 514" width="760" height="514" role="img" aria-label="Block diagram. pemu_host turns SPI into register accesses for pemu_cluster, which holds the chip registers, program memory of 8 blocks of 32 instructions, four engines, and the shared pins ui, uo and uio.">
+<style>
+  svg { --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --ink3:#8a8984; --grid:#e4e3df;
+        --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --ink3:#8f8e88; --grid:#33322f;
+          --line:#4a4945; --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --box:#252523; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }
+  .t2 { fill: var(--ink2); } .t3 { fill: var(--ink3); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .title { font-size: 15px; font-weight: 600; }
+  .lbl { font-size: 12px; } .sm { font-size: 11px; } .xs { font-size: 10px; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1; }
+</style>
+<rect width="760" height="514" rx="8" fill="var(--surface)"/>
+<text x="24" y="32" class="title">The chip: an SPI host interface and four engines sharing memory and pins</text>
+<rect x="250" y="50" width="260" height="44" rx="6" class="box"/>
+<text x="380" y="69" class="lbl" text-anchor="middle" font-weight="600">pemu_host</text>
+<text x="380" y="85" class="xs t2" text-anchor="middle">SPI mode 0 → one register access per clock</text>
+<text x="530" y="69" class="xs t2">SPI from the host computer</text>
+<text x="530" y="83" class="xs t3 mono">ui[5..7], uo[7]</text>
+<line x1="380" x2="380" y1="94" y2="118" class="axis" stroke-width="1.5"/>
+<rect x="24" y="118" width="712" height="330" rx="8" class="frame"/>
+<text x="40" y="138" class="sm t2" font-weight="600">pemu_cluster</text>
+<text x="380" y="138" class="xs t2" text-anchor="middle">chip registers: CTRL (run bits), BLOCKS (who owns each block), PROG_ADDR / PROG_DATA</text>
+<text x="40" y="166" class="lbl" font-weight="600">Program memory</text>
+<text x="40" y="182" class="xs t2">8 blocks of 32 instructions, one read port each;</text>
+<text x="40" y="195" class="xs t2">each read only by the engine it belongs to</text>
+<rect x="300" y="158" width="48" height="34" rx="4" fill="var(--s1)" fill-opacity="0.22" stroke="var(--s1)"/>
+<text x="324.0" y="173" class="xs" text-anchor="middle">block 0</text>
+<text x="324.0" y="186" class="xs t2" text-anchor="middle">engine 0</text>
+<rect x="352" y="158" width="48" height="34" rx="4" fill="var(--s1)" fill-opacity="0.22" stroke="var(--s1)"/>
+<text x="376.0" y="173" class="xs" text-anchor="middle">block 1</text>
+<text x="376.0" y="186" class="xs t2" text-anchor="middle">engine 0</text>
+<rect x="404" y="158" width="48" height="34" rx="4" fill="var(--s1)" fill-opacity="0.22" stroke="var(--s1)"/>
+<text x="428.0" y="173" class="xs" text-anchor="middle">block 2</text>
+<text x="428.0" y="186" class="xs t2" text-anchor="middle">engine 0</text>
+<rect x="456" y="158" width="48" height="34" rx="4" fill="var(--s1)" fill-opacity="0.22" stroke="var(--s1)"/>
+<text x="480.0" y="173" class="xs" text-anchor="middle">block 3</text>
+<text x="480.0" y="186" class="xs t2" text-anchor="middle">engine 0</text>
+<rect x="508" y="158" width="48" height="34" rx="4" fill="var(--s2)" fill-opacity="0.22" stroke="var(--s2)"/>
+<text x="532.0" y="173" class="xs" text-anchor="middle">block 4</text>
+<text x="532.0" y="186" class="xs t2" text-anchor="middle">engine 1</text>
+<rect x="560" y="158" width="48" height="34" rx="4" fill="var(--s2)" fill-opacity="0.22" stroke="var(--s2)"/>
+<text x="584.0" y="173" class="xs" text-anchor="middle">block 5</text>
+<text x="584.0" y="186" class="xs t2" text-anchor="middle">engine 1</text>
+<rect x="612" y="158" width="48" height="34" rx="4" fill="var(--s3)" fill-opacity="0.22" stroke="var(--s3)"/>
+<text x="636.0" y="173" class="xs" text-anchor="middle">block 6</text>
+<text x="636.0" y="186" class="xs t2" text-anchor="middle">engine 2</text>
+<rect x="664" y="158" width="48" height="34" rx="4" fill="var(--s4)" fill-opacity="0.22" stroke="var(--s4)"/>
+<text x="688.0" y="173" class="xs" text-anchor="middle">block 7</text>
+<text x="688.0" y="186" class="xs t2" text-anchor="middle">engine 3</text>
+<text x="300" y="208" class="xs t3">an example layout: a 4-block program, a 2-block one, two of 1 block</text>
+<rect x="40" y="222" width="163" height="132" rx="6" class="box"/>
+<rect x="40" y="222" width="5" height="132" rx="2" fill="var(--s1)"/>
+<text x="54" y="242" class="lbl" font-weight="600">engine 0</text>
+<text x="54" y="262" class="xs t2">X, Y: 8-bit scratch</text>
+<text x="54" y="277" class="xs t2">ISR, OSR: 8-bit shift</text>
+<text x="54" y="292" class="xs t2">CRC: 16 bits</text>
+<text x="54" y="307" class="xs t2">TX, RX FIFOs: 4 bytes</text>
+<text x="54" y="322" class="xs t2">4 flags</text>
+<text x="54" y="337" class="xs t2">clock divider, settings</text>
+<rect x="213" y="222" width="163" height="132" rx="6" class="box"/>
+<rect x="213" y="222" width="5" height="132" rx="2" fill="var(--s2)"/>
+<text x="227" y="242" class="lbl" font-weight="600">engine 1</text>
+<text x="227" y="262" class="xs t2">X, Y: 8-bit scratch</text>
+<text x="227" y="277" class="xs t2">ISR, OSR: 8-bit shift</text>
+<text x="227" y="292" class="xs t2">CRC: 16 bits</text>
+<text x="227" y="307" class="xs t2">TX, RX FIFOs: 4 bytes</text>
+<text x="227" y="322" class="xs t2">4 flags</text>
+<text x="227" y="337" class="xs t2">clock divider, settings</text>
+<rect x="386" y="222" width="163" height="132" rx="6" class="box"/>
+<rect x="386" y="222" width="5" height="132" rx="2" fill="var(--s3)"/>
+<text x="400" y="242" class="lbl" font-weight="600">engine 2</text>
+<text x="400" y="262" class="xs t2">X, Y: 8-bit scratch</text>
+<text x="400" y="277" class="xs t2">ISR, OSR: 8-bit shift</text>
+<text x="400" y="292" class="xs t2">CRC: 16 bits</text>
+<text x="400" y="307" class="xs t2">TX, RX FIFOs: 4 bytes</text>
+<text x="400" y="322" class="xs t2">4 flags</text>
+<text x="400" y="337" class="xs t2">clock divider, settings</text>
+<rect x="559" y="222" width="163" height="132" rx="6" class="box"/>
+<rect x="559" y="222" width="5" height="132" rx="2" fill="var(--s4)"/>
+<text x="573" y="242" class="lbl" font-weight="600">engine 3</text>
+<text x="573" y="262" class="xs t2">X, Y: 8-bit scratch</text>
+<text x="573" y="277" class="xs t2">ISR, OSR: 8-bit shift</text>
+<text x="573" y="292" class="xs t2">CRC: 16 bits</text>
+<text x="573" y="307" class="xs t2">TX, RX FIFOs: 4 bytes</text>
+<text x="573" y="322" class="xs t2">4 flags</text>
+<text x="573" y="337" class="xs t2">clock divider, settings</text>
+<rect x="40" y="366" width="682" height="62" rx="6" class="box"/>
+<text x="56" y="386" class="lbl" font-weight="600">Pins</text>
+<text x="56" y="403" class="xs t2">outputs OR-ed, open-drain pulls AND-ed; every engine reads the pins as the chip drives them,</text>
+<text x="56" y="417" class="xs t2">so one engine sees another's output on the next clock</text>
+<line x1="150" x2="150" y1="448" y2="470" class="axis" stroke-width="1.5"/>
+<text x="150" y="486" class="sm mono" text-anchor="middle">ui[0..7]</text>
+<text x="150" y="500" class="xs t2" text-anchor="middle">in</text>
+<line x1="380" x2="380" y1="448" y2="470" class="axis" stroke-width="1.5"/>
+<text x="380" y="486" class="sm mono" text-anchor="middle">uo[0..6]</text>
+<text x="380" y="500" class="xs t2" text-anchor="middle">out</text>
+<line x1="610" x2="610" y1="448" y2="470" class="axis" stroke-width="1.5"/>
+<text x="610" y="486" class="sm mono" text-anchor="middle">uio[0..7]</text>
+<text x="610" y="500" class="xs t2" text-anchor="middle">in, out, open drain</text>
+</svg>

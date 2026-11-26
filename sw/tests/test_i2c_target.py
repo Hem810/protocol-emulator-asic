@@ -7,10 +7,10 @@ model in test_i2c.py, so here it is the reference.
 
 from pathlib import Path
 
-from bus_models import set_uio_in, uio_drive
+from bus_models import PulledUp, set_uio_in, uio_drive
 from pemu.asm import assemble
 from pemu.emu import Emu
-from test_i2c import ACK, NACK, START, STOP, check_timing
+from test_i2c import ACK, NACK, RISE_US, START, STOP, check_timing
 
 PROGRAMS = Path(__file__).resolve().parent.parent / "programs"
 SCL, SDA = 2, 3  # uio bits in both programs
@@ -23,7 +23,7 @@ WAITING_FOR_START = 1  # the target's `wait 0, SDA`, where it sits while the bus
 
 
 class Link:
-    def __init__(self):
+    def __init__(self, rise_us: float = 0.0):
         self.controller = Emu(assemble((PROGRAMS / "i2c_controller.s").read_text()))
         self.target = Emu(assemble((PROGRAMS / "i2c_target.s").read_text()))
         self.scl = self.sda = 1
@@ -33,6 +33,7 @@ class Link:
         self.received = bytearray()  # what the target passed to its host
         self.target_host_reads = True
         self.target_inputs: list[tuple[int, int]] = []  # (scl, sda) the target saw on each of its ticks
+        self.lines = [PulledUp(round(rise_us / CLOCK_US)) for _ in (SCL, SDA)]
 
     def step(self) -> None:
         """One clock. An engine ticks on the last clock of its tick, and all see the bus as it was."""
@@ -49,7 +50,8 @@ class Link:
         for bit in (SCL, SDA):
             drives = [uio_drive(emu, bit) for emu in (self.controller, self.target)]
             assert 1 not in drives, "nothing on an I2C bus may drive a line high"
-            levels.append(0 if 0 in drives else 1)
+            levels.append(self.lines[len(levels)].level(0 in drives))
+            self.lines[len(levels) - 1].commit(0 in drives)
         self.scl, self.sda = levels
         self.trace.append((self.scl, self.sda))
         self.clock += 1
@@ -196,4 +198,15 @@ def test_bus_timing_with_the_target_on_it():
     link.target.host_write(b"\x00\xff\xa5")
     link.transfer(write(WRITE, b"\x00\xff\x55", stop=False) + write(0x51 << 1, b"\x01") + write(WRITE, b"\xaa"))
     link.transfer(read(3))
+    check_timing(link.trace, CLOCK_US, "standard")
+
+
+def test_with_the_slowest_rise_the_standard_allows():
+    link = Link(rise_us=RISE_US["standard"])
+    link.target.host_write(b"\xc3\x3c")
+    result = link.transfer(write(WRITE, b"\x20", stop=False) + read(2))
+    assert [ack for _, ack in result[:3]] == [0, 0, 0]
+    assert bytes(link.received) == b"\x20"
+    assert bytes(byte for byte, _ in result[3:]) == b"\xc3\x3c"
+    assert link.target.pc == WAITING_FOR_START
     check_timing(link.trace, CLOCK_US, "standard")

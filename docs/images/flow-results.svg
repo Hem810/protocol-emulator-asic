@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 334" width="760" height="334" role="img" aria-label="Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns.">
+<style>
+  svg { --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --ink3:#8a8984; --grid:#e4e3df;
+        --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --ink3:#8f8e88; --grid:#33322f;
+          --line:#4a4945; --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --box:#252523; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }
+  .t2 { fill: var(--ink2); } .t3 { fill: var(--ink3); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .title { font-size: 15px; font-weight: 600; }
+  .lbl { font-size: 12px; } .sm { font-size: 11px; } .xs { font-size: 10px; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1; }
+</style>
+<rect width="760" height="334" rx="8" fill="var(--surface)"/>
+<text x="24" y="32" class="title">Each run through the Tiny Tapeout flow (IHP CMOS5L, 8x4 tiles, 20 ns clock)</text>
+<text x="24" y="64" class="lbl" font-weight="600">Area used</text>
+<line x1="58" x2="364" y1="256.0" y2="256.0" class="axis"/>
+<text x="52" y="260.0" class="xs t3" text-anchor="end">0%</text>
+<line x1="58" x2="364" y1="231.7" y2="231.7" class="grid"/>
+<text x="52" y="235.7" class="xs t3" text-anchor="end">10%</text>
+<line x1="58" x2="364" y1="207.4" y2="207.4" class="grid"/>
+<text x="52" y="211.4" class="xs t3" text-anchor="end">20%</text>
+<line x1="58" x2="364" y1="183.1" y2="183.1" class="grid"/>
+<text x="52" y="187.1" class="xs t3" text-anchor="end">30%</text>
+<line x1="58" x2="364" y1="158.9" y2="158.9" class="grid"/>
+<text x="52" y="162.9" class="xs t3" text-anchor="end">40%</text>
+<line x1="58" x2="364" y1="134.6" y2="134.6" class="grid"/>
+<text x="52" y="138.6" class="xs t3" text-anchor="end">50%</text>
+<line x1="58" x2="364" y1="110.3" y2="110.3" class="grid"/>
+<text x="52" y="114.3" class="xs t3" text-anchor="end">60%</text>
+<line x1="58" x2="364" y1="86.0" y2="86.0" class="grid"/>
+<text x="52" y="90.0" class="xs t3" text-anchor="end">70%</text>
+<path d="M72.5,256 V243.72857142857143 Q72.5,239.72857142857143 76.5,239.72857142857143 H90.5 Q94.5,239.72857142857143 94.5,243.72857142857143 V256 Z" fill="var(--s1)"/>
+<text x="83.5" y="233.7" class="sm" text-anchor="middle">6.7%</text>
+<text x="83.5" y="272" class="xs t2" text-anchor="middle">v1</text>
+<path d="M123.5,256 V233.04285714285714 Q123.5,229.04285714285714 127.5,229.04285714285714 H141.5 Q145.5,229.04285714285714 145.5,233.04285714285714 V256 Z" fill="var(--s1)"/>
+<text x="134.5" y="223.0" class="sm" text-anchor="middle">11.1%</text>
+<text x="134.5" y="272" class="xs t2" text-anchor="middle">v2</text>
+<path d="M174.5,256 V112.82857142857142 Q174.5,108.82857142857142 178.5,108.82857142857142 H192.5 Q196.5,108.82857142857142 196.5,112.82857142857142 V256 Z" fill="var(--s1)"/>
+<text x="185.5" y="102.8" class="sm" text-anchor="middle">60.6%</text>
+<text x="185.5" y="272" class="xs t2" text-anchor="middle">v3</text>
+<path d="M225.5,256 V115.74285714285716 Q225.5,111.74285714285716 229.5,111.74285714285716 H243.5 Q247.5,111.74285714285716 247.5,115.74285714285716 V256 Z" fill="var(--s1)"/>
+<text x="236.5" y="105.7" class="sm" text-anchor="middle">59.4%</text>
+<text x="236.5" y="272" class="xs t2" text-anchor="middle">v3, held</text>
+<text x="236.5" y="285" class="xs t2" text-anchor="middle">writes</text>
+<path d="M276.5,256 V115.74285714285716 Q276.5,111.74285714285716 280.5,111.74285714285716 H294.5 Q298.5,111.74285714285716 298.5,115.74285714285716 V256 Z" fill="var(--s1)"/>
+<text x="287.5" y="105.7" class="sm" text-anchor="middle">59.4%</text>
+<text x="287.5" y="272" class="xs t2" text-anchor="middle">v3 +</text>
+<text x="287.5" y="285" class="xs t2" text-anchor="middle">USB</text>
+<path d="M327.5,256 V105.05714285714288 Q327.5,101.05714285714288 331.5,101.05714285714288 H345.5 Q349.5,101.05714285714288 349.5,105.05714285714288 V256 Z" fill="var(--s1)"/>
+<text x="338.5" y="95.1" class="sm" text-anchor="middle">63.8%</text>
+<text x="338.5" y="272" class="xs t2" text-anchor="middle">v4</text>
+<text x="396" y="64" class="lbl" font-weight="600">Worst setup slack, slow corner</text>
+<line x1="430" x2="736" y1="256.0" y2="256.0" class="axis"/>
+<text x="424" y="260.0" class="xs t3" text-anchor="end">0 ns</text>
+<line x1="430" x2="736" y1="227.7" y2="227.7" class="grid"/>
+<text x="424" y="231.7" class="xs t3" text-anchor="end">1 ns</text>
+<line x1="430" x2="736" y1="199.3" y2="199.3" class="grid"/>
+<text x="424" y="203.3" class="xs t3" text-anchor="end">2 ns</text>
+<line x1="430" x2="736" y1="171.0" y2="171.0" class="grid"/>
+<text x="424" y="175.0" class="xs t3" text-anchor="end">3 ns</text>
+<line x1="430" x2="736" y1="142.7" y2="142.7" class="grid"/>
+<text x="424" y="146.7" class="xs t3" text-anchor="end">4 ns</text>
+<line x1="430" x2="736" y1="114.3" y2="114.3" class="grid"/>
+<text x="424" y="118.3" class="xs t3" text-anchor="end">5 ns</text>
+<line x1="430" x2="736" y1="86.0" y2="86.0" class="grid"/>
+<text x="424" y="90.0" class="xs t3" text-anchor="end">6 ns</text>
+<text x="455.5" y="237" class="xs t3" text-anchor="middle">not</text>
+<text x="455.5" y="250" class="xs t3" text-anchor="middle">recorded</text>
+<text x="455.5" y="272" class="xs t2" text-anchor="middle">v1</text>
+<text x="506.5" y="237" class="xs t3" text-anchor="middle">not</text>
+<text x="506.5" y="250" class="xs t3" text-anchor="middle">recorded</text>
+<text x="506.5" y="272" class="xs t2" text-anchor="middle">v2</text>
+<path d="M546.5,256 V200.5 Q546.5,196.5 550.5,196.5 H564.5 Q568.5,196.5 568.5,200.5 V256 Z" fill="var(--s1)"/>
+<text x="557.5" y="190.5" class="sm" text-anchor="middle">2.1</text>
+<text x="557.5" y="272" class="xs t2" text-anchor="middle">v3</text>
+<path d="M597.5,256 V115.5 Q597.5,111.5 601.5,111.5 H615.5 Q619.5,111.5 619.5,115.5 V256 Z" fill="var(--s1)"/>
+<text x="608.5" y="105.5" class="sm" text-anchor="middle">5.1</text>
+<text x="608.5" y="272" class="xs t2" text-anchor="middle">v3, held</text>
+<text x="608.5" y="285" class="xs t2" text-anchor="middle">writes</text>
+<path d="M648.5,256 V126.83333333333334 Q648.5,122.83333333333334 652.5,122.83333333333334 H666.5 Q670.5,122.83333333333334 670.5,126.83333333333334 V256 Z" fill="var(--s1)"/>
+<text x="659.5" y="116.8" class="sm" text-anchor="middle">4.7</text>
+<text x="659.5" y="272" class="xs t2" text-anchor="middle">v3 +</text>
+<text x="659.5" y="285" class="xs t2" text-anchor="middle">USB</text>
+<path d="M699.5,256 V160.83333333333331 Q699.5,156.83333333333331 703.5,156.83333333333331 H717.5 Q721.5,156.83333333333331 721.5,160.83333333333331 V256 Z" fill="var(--s1)"/>
+<text x="710.5" y="150.8" class="sm" text-anchor="middle">3.5</text>
+<text x="710.5" y="272" class="xs t2" text-anchor="middle">v4</text>
+<text x="24" y="318" class="xs t3">The v1 and v2 runs recorded no slack figure. Every run passed precheck, with no setup or hold violations.</text>
+</svg>

@@ -33,7 +33,9 @@ being right, the tests check:
   which checks that the device model really tells the modes apart.
 - **I2C:** every minimum time in the specification for standard mode at 100 kHz and fast mode
   at 385 kHz, clock stretching after every bit, and that the controller never drives SCL or SDA
-  high or touches any other pin.
+  high or touches any other pin. A register read also runs with both lines as slow to rise as
+  the specification allows (1 us in standard mode and 0.3 us in fast mode, 30% to 70%), with
+  the timing checked at the level that reads high.
 - **UART receive:** start edges at every eighth of a tick, bytes back to back with the sender
   2% fast and 2% slow, a framing error, and a glitch too short to be a start bit.
 - **SPI target:** in all four modes, the measured fastest clock at every alignment, MISO released while CS is
@@ -41,7 +43,8 @@ being right, the tests check:
 - **I2C target:** only its own address is acknowledged, writes and reads, a write then a read
   after a repeated START, a STOP followed at once by a START, and a slow host in both
   directions: the clock is stretched and no byte is lost. Bus timing is checked throughout,
-  including when the target is the one releasing the clock.
+  including when the target is the one releasing the clock, and with the slowest rise time
+  standard mode allows.
 
 - **JTAG:** IDCODE after a reset, and a reset from any state; the IR captures `...01` and
   updates; a USER register written and read back at lengths from 1 to 65 bits and at 1,100
@@ -52,13 +55,16 @@ being right, the tests check:
   and low for 700-1000, a 1 high for 650-950 and low for 300-600), and only 50 us low latches.
   Frames reach every LED in a chain at 25, 50 and 60 MHz; frames shorter and longer than the
   chain; a second frame; and a host pause in the middle of a frame.
-- **1-Wire:** the master's pulses are checked against standard-speed timing (a reset of
-  480-960 us and 480 us before the next slot; a slot low for 1-15 or 60-120 us, at least 60 us
-  apart, with 1 us of recovery). Presence pulses at both ends of the standard's range, a device
-  that holds a 0 for only the minimum 15 us, an empty bus, READ ROM, MATCH ROM with two
-  devices, the scratchpad with its CRC, and a ROM search over five devices. The chip checks
-  the CRC8 of a ROM and of scratchpads of random data, good and with one of the 72 bits sent
-  wrong (the device model can flip a bit, as noise on the bus would).
+- **1-Wire:** the master's pulses are checked against standard-speed timing (a reset of 480-960
+  us and 480 us before the next slot; a slot low for 1-15 or 60-120 us, at least 60 us apart,
+  with 1 us of recovery). Presence pulses at both ends of the standard's range, on a bus that
+  rises at once and on one that takes 8 us, a device that holds a 0 for only the minimum 15 us,
+  an empty bus, READ ROM, MATCH ROM with two devices, the scratchpad with its CRC, and a ROM
+  search over five devices. The bus takes 2.5 us to rise after it is let go, and a search and a
+  read run on a bus that takes 8 us (about 4.7k and 1.4 nF), with the 1 us high between slots
+  measured from when the bus has risen. The chip checks the CRC8 of a ROM and of scratchpads of
+  random data, good and with one of the 72 bits sent wrong (the device model can flip a bit, as
+  noise on the bus would).
 - **PS/2:** the keyboard model clocks frames, honours inhibit and request-to-send, aborts and
   resends when the host takes the bus mid-frame, acknowledges and answers commands, and checks
   that the host held the clock low for 100 us and changed DATA only while the clock was low. Its
@@ -83,7 +89,9 @@ being right, the tests check:
   CRC. Tests: enumeration, keyboard reports with NAKs between them, runs of 1s both ways, a
   device clock 1.5% off either way with each transition moved by up to 75 ns, late and early
   replies, a timeout of 16 to 18 bit times, a stuffing error (the packet is not acknowledged
-  and comes again) and a bad CRC (acknowledged by the chip, caught by the host).
+  and comes again, even one whose CRC looks good up to the error: a search found such a
+  packet), a bad CRC (not acknowledged, so it comes again), and a device unplugged during its
+  EOP, which leaves the bus in SE0: the chip gives up within 8 bit times and raises flag 3.
 
 ## Firmware on several engines
 
@@ -94,9 +102,9 @@ programs at a time, each loaded through the same host code that drives the real 
   device model, and WS2812 LEDs, on four engines with four clock dividers. The UART transmitter
   is looped back into the receiver, and the LED and SPI models check their timing as before.
 - **One program on two engines:** the UART transmitter on two pins at two speeds.
-- **USB beside three other protocols:** the USB host, in five blocks, enumerates a device with
+- **USB beside three other protocols:** the USB host, in four blocks, enumerates a device with
   a clock 1% fast and jittery transitions while UART out and back and the LEDs run on the other
-  three engines: every block of program memory in use.
+  three engines, with seven of the eight blocks of program memory in use.
 - **The chip talking to itself:** the I2C controller and target on two engines, sharing SCL and
   SDA with only pull-ups, with the I2C bus timing checked; and the SPI controller and target on
   two engines in all four modes.
@@ -217,11 +225,11 @@ through `pemu_core.v`, whose own mutant is caught).
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 132 firmware
-mutants (27 of them in CAN, 13 in PS/2 and 12 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+runs the tests. A change the tests do not catch is a gap in the tests. There are 137 firmware
+mutants (27 of them in CAN, 21 in USB, 13 in PS/2 and 13 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-209 are caught. The 13 mutants in the modules with formal
+214 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.
@@ -245,6 +253,14 @@ Writing the bus models for the protocols added with the instruction set frozen f
   controller built for the wrong mode passed. Found by running every build against every mode.
 - The PS/2 model's lines rose at once. With a rise time, a PS/2 mutant that dropped a wait
   is caught, and a real bug in the program showed up (`docs/isa-notes.md`, PS/2).
+- The 1-Wire model's bus rose at once too. With a rise time, the controller's 6 us between
+  slots turned out to leave less than the 1 us high the standard asks for once the bus takes
+  more than 5 us to rise. The program now leaves 10 us, Maxim's recommended recovery, and works
+  up to 8 us, where its read at 14 us becomes the limit. The rise time also lengthened the
+  presence pulse the master sees, and a mutant that looked for it 10 us late got past; the
+  presence tests now also run on a bus that rises at once. The I2C models gained a rise time at
+  the same time and found nothing: both I2C programs wait for SCL to read high before timing
+  its high phase.
 - The SWD model took the floating turnaround cycle after its own data for the start of a new
   request. Its time keeping, and the 1-Wire bus's, drifted when stepped in 0.2 us ticks, which
   showed up only end to end.
@@ -406,8 +422,8 @@ Locally:
   emulator does not model this. The end-to-end tests run with it at each program's own clock
   divider (a tenth of it for 1-Wire and PS/2); a program running at one or two clocks per tick
   has to allow for it.
-- Only the PS/2 model gives its lines a rise time. The I2C and 1-Wire models, also open drain,
-  rise at once.
+- The open-drain lines (I2C, 1-Wire, PS/2) rise with a fixed delay, not an RC curve, and
+  have no ringing or noise. USB and CAN have jitter but no rise time.
 - The chip does not stop the host from taking a block of program memory from a running
   engine; `host.Layout` is what keeps programs apart. The chip model raises an error if an
   engine runs from a block it does not own, so the tests would notice, but a host that keeps its

@@ -7,6 +7,8 @@
 ;   0x02            receive the reply. Every byte goes to the host, the SYNC
 ;                   first, and flag 0 is raised at its EOP. Flag 1: no reply
 ;                   came within 16 bit times. Flag 2: a bit-stuffing error.
+;                   Flag 3: the EOP did not end within 8 bit times, so the
+;                   device has gone.
 ;   0x04 pid        send this handshake if the reply was a data packet with a
 ;                   good CRC, else drop it
 ;   0x08            drive SE0, a bus reset, until the next command
@@ -161,17 +163,19 @@ rstuff: set y, 6          [7]   ; d+3  drop the stuffed bit
         mov y, y          [1]   ; d+19
         jmp rbit                ; d+21
 
-rend:   wait 1, DM              ; the J at the end of the EOP
-        jmp crcok, rgood        ; a data packet with a good CRC
-        set y, 1                ; anything else gets no handshake
+stuffe: flag 2                  ; a bit-stuffing error: wait for the EOP, so
+        crc zero                ; that the host's next packet does not collide
+serr:   jmp pin DP, serr        ; with the rest of this one (and the CRC
+        jmp pin DM, serr        ; cannot pass)
+rend:   set x, 127              ; the J at the end of the EOP, within 8 bit
+rendw:  jmp pin DM, rendj       ; times; a bus left in SE0 has lost its
+        jmp xdec, rendw         ; device, which leaves it to the pull-downs
+        flag 3
+        jmp rbad
+rendj:  jmp crcok, rgood        ; a data packet with a good CRC
+rbad:   set y, 1                ; anything else gets no handshake
         flag 0
         jmp idle
 rgood:  set y, 0
         flag 0
-        jmp idle
-stuffe: flag 2                  ; a bit-stuffing error: wait for the EOP, so
-        set y, 1                ; that the host's next packet does not collide
-serr:   jmp pin DP, serr        ; with the rest of this one
-        jmp pin DM, serr
-        wait 1, DM
         jmp idle

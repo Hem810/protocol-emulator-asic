@@ -170,7 +170,7 @@ def usb_link(board: Board, engine: int):
 
 
 def test_usb_beside_three_other_protocols():
-    # USB takes five blocks of program memory; UART out and back and the LEDs fill the rest.
+    # USB takes four blocks of program memory, and UART out and back and the LEDs one each.
     board = Board()
     usb_host, uart_tx, uart_rx, leds = (firmware(name) for name in ("usb_host.s", "uart_tx.s", "uart_rx.s", "ws2812.s"))
     device = UsbDevice(tick_ns=20, bit_ns=32 * 20, rate=1.01, jitter_ns=40)  # 16 ticks of 2 clocks
@@ -187,7 +187,7 @@ def test_usb_beside_three_other_protocols():
     board.devices.append(wiring)
     for engine, prog in enumerate((usb_host, uart_tx, uart_rx, leds)):
         board.load(engine, prog)
-    assert sorted(board.layout.owners()) == [0, 0, 0, 0, 0, 1, 2, 3], "every block in use"
+    assert [len(p.blocks) for p in board.layout.programs.values()] == [4, 1, 1, 1]
     board.start(0, 1, 3)
     board.run(2000)  # the receiver must see the line idle before it starts
     board.start(2)

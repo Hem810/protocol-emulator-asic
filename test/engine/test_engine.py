@@ -590,6 +590,12 @@ async def test_usb_host(dut, clkdiv):
     assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) == b"\x00\x00\x04\x00\x00\x00\x00\x00"
     assert await usb.drive_async(host_.interrupt_in(3, 1), exchange) is None  # NAK
     assert device.address == 3 and device.missed_handshakes == 0
+    device.unplug = True  # during the EOP of its next NAK: the bus stays in SE0
+    try:
+        await usb.drive_async(host_.interrupt_in(3, 1), exchange)
+        raise AssertionError("an unplugged device was not reported")
+    except usb.UsbError as error:
+        assert "gone" in str(error)
 
 
 def can_frames_from(data: bytes, count: int) -> list:
