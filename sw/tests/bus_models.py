@@ -1338,6 +1338,366 @@ class UsbDevice:
         self._state = _J
 
 
+class LowSpeedHost:
+    """The host's end of a low-speed USB link, for testing a device: it drives
+    the transactions and checks what the device sends against the standard.
+
+    Each tick: `drive()` is what the host drives for the tick, (D+, D-) or None
+    while it lets go; then `step(dp, dm)` with the bus as it then is. With
+    nothing driving, the device's 1.5k pull-up on D- makes the bus J. Times are
+    in ns. `start(gen)` runs one of the transfer generators below (bus_reset,
+    control_in, control_out, interrupt_in, ...); `done` and `result` say when
+    it has finished and what it returned.
+
+    Sending, the host runs at `rate` times 1.5 Mbit/s and moves each transition
+    by up to `jitter_ns`; it leaves `gap_bits` between its own packets (2 at
+    least), and `ack_bits` before its ACK of a data packet (at most 7.5).
+
+    Receiving, it decodes the device's packet from the times of its
+    transitions, the device's clock may be 1.5% off, and checks: the response
+    starts 2 to 6.5 bit times after the host's EOP (the device's turnaround);
+    the SYNC, bit stuffing, the PID, the CRC16 of data, a whole number of bytes;
+    the EOP's SE0 lasts 1.25 to 1.5 us (1.875 to 2.25 bit times); transitions are within `jitter_limit_ns`
+    of where the device's own bit clock puts them (the largest error is kept
+    in `worst_jitter_ns`). No reply within 16 bit times is a timeout.
+    Breaking a rule raises AssertionError and fails the test.
+
+    Faults for the next packets the host sends: `bad_crc16` data packets with a
+    wrong CRC, `bad_crc5` tokens with a wrong CRC5, `unstuffed` packets sent
+    without bit stuffing; and `skip_acks` data packets from the device left
+    without an ACK, as if they had arrived damaged (the transaction is retried).
+    """
+
+    def __init__(self, tick_ns: float, bit_ns: float = USB_LS_BIT_NS, rate: float = 1.0, jitter_ns: float = 0.0,
+                 seed: int = 0, gap_bits: float = 3.0, ack_bits: float = 3.0, jitter_limit_ns: float = 95.0,
+                 retries: int = 3, nak_limit: int = 200):
+        self.tick_ns, self.bit_ns = tick_ns, bit_ns
+        self.rate, self.jitter_ns = rate, jitter_ns
+        self.gap_bits, self.ack_bits = gap_bits, ack_bits
+        self.jitter_limit_ns = jitter_limit_ns
+        self.retries, self.nak_limit = retries, nak_limit
+        self.bad_crc16 = self.bad_crc5 = self.skip_acks = self.unstuffed = 0
+        self._rng = __import__("random").Random(seed)
+        self.now = 0.0
+        self._ticks = 0
+        self._drive = None
+        self._bus = (0, 1)
+        self._task = None
+        self.result = None
+        self.log: list[str] = []
+        self.response_gaps: list[float] = []  # bits from the host's EOP to the device's packet
+        self.worst_jitter_ns = 0.0
+        self.timeouts = 0
+        self._eop_end = -1e18  # the end of the last EOP on the bus (SE0 to J)
+
+    # --- ticking -----------------------------------------------------------
+
+    def drive(self):
+        return self._drive
+
+    def step(self, dp: int, dm: int) -> None:
+        self._bus = (dp, dm)
+        if self._task is not None:
+            try:
+                next(self._task)
+            except StopIteration as stop:
+                self.result, self._task = stop.value, None
+        self._ticks += 1
+        self.now = self._ticks * self.tick_ns
+
+    def start(self, gen) -> None:
+        assert self._task is None, "a transfer is already running"
+        self.result, self._task = None, gen
+
+    @property
+    def done(self) -> bool:
+        return self._task is None
+
+    # --- the wire ------------------------------------------------------------
+
+    def _wait(self, ns: float):
+        end = self.now + ns
+        while self.now < end - 1e-6:
+            yield
+
+    def _send(self, data: bytes, gap_bits: float | None = None):
+        """SYNC, the bytes (LSB first, stuffed, NRZI), EOP; starting `gap_bits` after the last EOP."""
+        gap = self.gap_bits if gap_bits is None else gap_bits
+        start = max(self.now, self._eop_end + gap * self.bit_ns)
+        yield from self._wait(start - self.now)
+        assert self._bus == (0, 1), f"{self.now:.0f} ns: the bus is {self._bus} when the host wants to send"
+        stuff = not self.unstuffed
+        self.unstuffed = max(0, self.unstuffed - 1)
+        bits, ones = [], 0
+        for bit in [0] * 7 + [1] + _lsb_bits(data):
+            bits.append(bit)
+            ones = ones + 1 if bit else 0
+            if ones == 6 and stuff:
+                bits.append(0)
+                ones = 0
+        bit_ns = self.bit_ns / self.rate
+        t0 = self.now + self.tick_ns
+        level, schedule = (0, 1), [(t0 - self.tick_ns, (0, 1))]
+        for n, bit in enumerate(bits):
+            if bit == 0:
+                level = (level[1], level[0])
+                schedule.append((t0 + n * bit_ns + self._rng.uniform(-self.jitter_ns, self.jitter_ns), level))
+        end = t0 + len(bits) * bit_ns
+        schedule += [(end, (0, 0)), (end + 2 * bit_ns, (0, 1)), (end + 3 * bit_ns, None)]
+        while schedule:
+            while schedule and schedule[0][0] <= self.now + 1e-6:
+                self._drive = schedule.pop(0)[1]
+            yield
+        self._eop_end = end + 2 * bit_ns
+        pid = data[0] & 0xF
+        self.log.append(f"host {_USB_PIDS.get(pid, hex(data[0]))}" + (f" {data[1:].hex()}" if len(data) > 1 else ""))
+
+    def _receive(self):
+        """The device's packet: (PID name, payload or None), or None if nothing came in 16 bit times."""
+        deadline = self._eop_end + 16 * self.bit_ns
+        start = None  # when the first line moved
+        while _USB_STATES[self._bus] != _K:
+            if _USB_STATES[self._bus] == _J:
+                start = None
+                if self.now > deadline:
+                    self.timeouts += 1
+                    self.log.append("timeout")
+                    return None
+            else:
+                if start is None:
+                    start = self.now - self.tick_ns  # it moved during the last tick
+                assert self.now - start < 0.3 * self.bit_ns, \
+                    f"{self.now:.0f} ns: {_USB_STATES[self._bus]} while waiting for a reply"
+            yield
+        if start is None:
+            start = self.now - self.tick_ns
+        gap = (start - self._eop_end) / self.bit_ns
+        assert 2.0 <= gap <= 6.5, f"{self.now:.0f} ns: the device answered {gap:.2f} bit times after the EOP"
+        self.response_gaps.append(gap)
+        edges, state, moved, se0 = [start], _K, None, None
+        while True:
+            yield
+            raw = _USB_STATES[self._bus]
+            if raw == state:
+                moved = None
+                continue
+            if moved is None:
+                moved = self.now - self.tick_ns
+            if raw in (_J, _K) and state in (_J, _K):
+                edges.append(moved)
+                state, moved = raw, None
+            elif raw == _SE0 and self.now - moved >= 0.3 * self.bit_ns:
+                se0, state, moved = moved, _SE0, None
+            elif raw == _SE1:
+                assert self.now - moved < 0.3 * self.bit_ns, f"{self.now:.0f} ns: SE1 from the device"
+            elif state == _SE0 and raw == _J:
+                break
+            elif state == _SE0:
+                raise AssertionError(f"{self.now:.0f} ns: the device's EOP ended in K")
+        end = moved
+        width = (end - se0) / self.bit_ns
+        assert 1.875 <= width <= 2.25, f"{self.now:.0f} ns: the device's EOP SE0 lasted {width:.2f} bit times"
+        self._eop_end = end
+        data = self._decode(edges, se0)
+        pid = data[0] & 0xF
+        assert data[0] >> 4 == (~pid & 0xF) and pid in _USB_PIDS, f"bad PID {data[0]:#04x} from the device"
+        name = _USB_PIDS[pid]
+        if name in ("ACK", "NAK", "STALL"):
+            assert len(data) == 1, f"a {name} with {len(data) - 1} more bytes"
+            self.log.append(f"device {name}")
+            return name, None
+        assert name in ("DATA0", "DATA1"), f"the device sent {name}"
+        bits = _lsb_bits(data[1:])
+        assert len(data) >= 3 and usb_crc16(bits[:-16]) == bits[-16:], f"bad CRC16 from the device: {data.hex()}"
+        self.log.append(f"device {name}" + (f" {data[1:-2].hex()}" if len(data) > 3 else ""))
+        return name, data[1:-2]
+
+    def _decode(self, edges: list[float], eop: float) -> bytes:
+        # The device's bit time, from the SYNC's first seven transitions, six bits apart.
+        assert len(edges) >= 7, f"{edges[0]:.0f} ns: a packet too short for a SYNC"
+        bit = (edges[6] - edges[0]) / 6
+        assert abs(bit / self.bit_ns - 1) <= 0.015 + 0.03, f"the device's bit time is {bit:.1f} ns"
+        bits = []
+        times = edges + [eop]
+        for a, b in zip(times, times[1:]):
+            n = round((b - a) / bit)
+            assert n >= 1, f"{a:.0f} ns: transitions {b - a:.0f} ns apart"
+            if b != eop:
+                error = abs(b - a - n * bit)
+                self.worst_jitter_ns = max(self.worst_jitter_ns, error)
+                assert error <= self.jitter_limit_ns, f"{a:.0f} ns: a transition {error:.0f} ns out"
+            bits += [0] + [1] * (n - 1)
+        unstuffed, ones, i = [], 0, 0
+        while i < len(bits):
+            unstuffed.append(bits[i])
+            ones = ones + 1 if bits[i] else 0
+            if ones == 6:
+                i += 1
+                assert i < len(bits) and bits[i] == 0, f"{edges[0]:.0f} ns: no stuffed 0 after six 1s from the device"
+                ones = 0
+            i += 1
+        assert unstuffed[:8] == [0] * 7 + [1], f"{edges[0]:.0f} ns: bad SYNC {unstuffed[:8]}"
+        body = unstuffed[8:]
+        assert body and len(body) % 8 == 0, f"{edges[0]:.0f} ns: a packet of {len(body)} bits from the device"
+        return _bits_to_bytes(body)
+
+    # --- packets -----------------------------------------------------------
+
+    def _token(self, pid: str, addr: int, endp: int) -> bytes:
+        code = {v: k for k, v in _USB_PIDS.items()}[pid]
+        bits = [(addr >> i) & 1 for i in range(7)] + [(endp >> i) & 1 for i in range(4)]
+        crc = usb_crc5(bits)
+        if self.bad_crc5:
+            self.bad_crc5 -= 1
+            crc[0] ^= 1
+        return bytes([code | ((~code & 0xF) << 4)]) + _bits_to_bytes(bits + crc)
+
+    def _data(self, pid: str, payload: bytes) -> bytes:
+        code = {v: k for k, v in _USB_PIDS.items()}[pid]
+        crc = usb_crc16(_lsb_bits(payload))
+        if self.bad_crc16:
+            self.bad_crc16 -= 1
+            crc[0] ^= 1
+        return bytes([code | ((~code & 0xF) << 4)]) + payload + _bits_to_bytes(crc)
+
+    def _ack(self):
+        yield from self._send(bytes([0xD2]), gap_bits=self.ack_bits)
+
+    # --- transactions --------------------------------------------------------
+
+    def bus_reset(self, us: float = 10.0, idle_bits: float = 20):
+        """SE0 for `us` (the standard has 10 ms, and a device must take 2.5 us as a reset), then idle."""
+        yield from self._wait(max(self.tick_ns, self._eop_end + self.gap_bits * self.bit_ns - self.now))
+        self._drive = (0, 0)
+        yield from self._wait(us * 1000)
+        self._drive = (0, 1)
+        yield from self._wait(self.bit_ns)
+        self._drive = None
+        self._eop_end = self.now
+        self.log.append("reset")
+        yield from self._wait(idle_bits * self.bit_ns)
+
+    def idle(self, bits: float):
+        """Nothing on the bus for a while: after SET_ADDRESS, a device has 2 ms before it must answer."""
+        yield from self._wait(bits * self.bit_ns)
+
+    def keep_alive(self):
+        """An EOP on its own, as a hub sends a low-speed port every frame."""
+        yield from self._wait(max(self.tick_ns, self._eop_end + self.gap_bits * self.bit_ns - self.now))
+        bit_ns = self.bit_ns / self.rate
+        self._drive = (0, 0)
+        yield from self._wait(2 * bit_ns)
+        self._drive = (0, 1)
+        yield from self._wait(bit_ns)
+        self._drive = None
+        self._eop_end = self.now - bit_ns
+        self.log.append("keep-alive")
+
+    def setup(self, addr: int, request: bytes):
+        """The SETUP stage: True once ACKed. A device must not NAK a SETUP."""
+        for _ in range(self.retries):
+            yield from self._send(self._token("SETUP", addr, 0))
+            yield from self._send(self._data("DATA0", request))
+            reply = yield from self._receive()
+            if reply is not None:
+                assert reply[0] == "ACK", f"the device answered a SETUP with {reply[0]}"
+                return True
+        return False
+
+    def transfer_in(self, addr: int, endp: int):
+        """One IN transaction: ("DATA0"/"DATA1", payload), "NAK", "STALL", None for no reply,
+        or "lost" for data the host left without an ACK."""
+        yield from self._send(self._token("IN", addr, endp))
+        reply = yield from self._receive()
+        if reply is None:
+            return None
+        if reply[0] in ("NAK", "STALL"):
+            return reply[0]
+        assert reply[0] in ("DATA0", "DATA1"), f"the device answered an IN with {reply[0]}"
+        if self.skip_acks:
+            self.skip_acks -= 1
+            self.log.append("host leaves it")
+            return "lost"
+        yield from self._ack()
+        return reply
+
+    def transfer_out(self, addr: int, endp: int, pid: str, payload: bytes):
+        """One OUT transaction: the handshake's name, or None."""
+        yield from self._send(self._token("OUT", addr, endp))
+        yield from self._send(self._data(pid, payload))
+        reply = yield from self._receive()
+        return None if reply is None else reply[0]
+
+    def _in_until_data(self, addr: int, endp: int):
+        errors = naks = 0
+        while True:
+            reply = yield from self.transfer_in(addr, endp)
+            if reply == "NAK":
+                naks += 1
+                assert naks <= self.nak_limit, f"device {addr} endpoint {endp} NAKed {naks} times"
+                yield from self._wait(4 * self.bit_ns)
+                continue
+            if reply is None or reply == "lost":
+                errors += 1
+                assert errors < self.retries, f"device {addr} endpoint {endp}: no reply {errors} times"
+                continue
+            return reply
+
+    def control_in(self, addr: int, request: bytes):
+        """A control read: the data, or "STALL"."""
+        assert (yield from self.setup(addr, request)), f"device {addr}: no ACK to a SETUP"
+        length = int.from_bytes(request[6:8], "little")
+        data, toggle = b"", "DATA1"
+        while len(data) < length:
+            reply = yield from self._in_until_data(addr, 0)
+            if reply == "STALL":
+                return "STALL"
+            pid, payload = reply
+            if pid != toggle:
+                continue  # our ACK was lost and this is the last packet again
+            data += payload
+            toggle = "DATA0" if toggle == "DATA1" else "DATA1"
+            if len(payload) < 8:
+                break
+        for _ in range(self.retries):
+            if (yield from self.transfer_out(addr, 0, "DATA1", b"")) == "ACK":
+                return data
+        raise AssertionError(f"device {addr}: no ACK to the status stage")
+
+    def control_out(self, addr: int, request: bytes):
+        """A control write with no data: "ACK" once the status stage is done, or "STALL"."""
+        assert (yield from self.setup(addr, request)), f"device {addr}: no ACK to a SETUP"
+        while True:
+            reply = yield from self._in_until_data(addr, 0)
+            if reply == "STALL":
+                return "STALL"
+            if reply == ("DATA1", b""):
+                return "ACK"
+            raise AssertionError(f"device {addr}: status stage answered with {reply}")
+
+    def get_descriptor(self, addr: int, kind: int, length: int, index: int = 0, request_type: int = 0x80):
+        return (yield from self.control_in(addr, bytes([request_type, 6, index, kind, 0, 0]) + length.to_bytes(2, "little")))
+
+    def set_address(self, addr: int, new: int):
+        return (yield from self.control_out(addr, bytes([0, 5, new, 0, 0, 0, 0, 0])))
+
+    def set_configuration(self, addr: int, config: int):
+        return (yield from self.control_out(addr, bytes([0, 9, config, 0, 0, 0, 0, 0])))
+
+    def interrupt_in(self, addr: int, endp: int):
+        """One poll: (PID name, report), or "NAK"."""
+        reply = yield from self.transfer_in(addr, endp)
+        assert reply is not None, f"device {addr} endpoint {endp}: no reply to an IN"
+        return reply
+
+    def run(self, *gens):
+        """Several transfers one after another; their results."""
+        results = []
+        for gen in gens:
+            results.append((yield from gen))
+        return results
+
+
 # --- CAN -----------------------------------------------------------------------
 
 

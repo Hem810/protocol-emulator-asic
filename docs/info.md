@@ -143,6 +143,10 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
 - Low-speed USB: D+ on `uio[0]` and D- on `uio[1]`, each through a 27 ohm resistor, with 15k
   pull-downs on both; the device brings its own pull-up. Run the chip at 48 MHz. USB pads are
   3.3 V; a USB socket's 5 V only powers the device.
+- Low-speed USB device (`usb_dev_rx.s` and `usb_dev.s` on two engines): D+ on `uio[0]` and D-
+  on `uio[1]`, each through a 27 ohm resistor, with a 1.5k pull-up on D- to 3.3 V; the host
+  brings the pull-downs. `uio[2..5]` carry signals between the two engines and must be left
+  unconnected. Run the chip at 48 MHz; the two programs fill all of program memory.
 - CAN: a 3.3 V transceiver, its TXD on `uio[0]` (open drain, with a pull-up) and its RXD on an
   input (`-D RX=ui0` for both programs). Both CAN programs drive the same TX pin; the
   transmitter raises `uio[1]` while it sends, which the receiver reads. Without a transceiver,

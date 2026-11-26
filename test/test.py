@@ -28,13 +28,14 @@ from bus_models import (  # noqa: E402
     Tap,
     TapChain,
     USB_DEVICE_DESCRIPTOR,
+    LowSpeedHost,
     UsbDevice,
     Ws2812Chain,
     set_uio_in,
     spi_controller_steps,
     uio_drive,
 )
-from pemu import can, onewire, swd, usb  # noqa: E402
+from pemu import can, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -562,6 +563,82 @@ async def test_usb_host(dut):
         raise AssertionError("an unplugged device was not reported")
     except usb.UsbError as error:
         assert "gone" in str(error)
+
+
+async def attach_usb_host(dut, usb_host: LowSpeedHost) -> None:
+    """A USB host on uio[0] (D+) and uio[1] (D-), with a low-speed device's pull-up on D-."""
+    while True:
+        await FallingEdge(dut.clk)
+        driven = usb_host.drive()
+        oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+        if driven is not None:
+            assert not oe & 3, "the host and the device both drive the bus"
+            dp, dm = driven
+        else:
+            dp, dm = ((out >> bit) & 1 if (oe >> bit) & 1 else idle for bit, idle in ((0, 0), (1, 1)))
+        usb_host.step(dp, dm)
+        dut.uio_in.value = dp | (dm << 1)
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def test_usb_device(dut):
+    # A low-speed USB device of two engines, usb_dev_rx.s on engine 0 and usb_dev.s on engine 1,
+    # with pemu.usb_dev as the chip's host, enumerated by a USB host model. At a fifth of its
+    # speed (a bit is 160 clocks, 3.2 us), so that the SPI host keeps the FIFOs moving.
+    chip = Chip(dut)
+    await chip.reset()
+    rx, dev = firmware("usb_dev_rx.s"), firmware("usb_dev.s")
+    rx.clkdiv = dev.clkdiv = 5
+    bit_ns = 20 * 32 * 5
+    usb_host = LowSpeedHost(tick_ns=20, bit_ns=bit_ns, rate=1.003, jitter_ns=bit_ns * 0.04, seed=4,
+                            jitter_limit_ns=bit_ns * 0.1)
+    cocotb.start_soon(attach_usb_host(dut, usb_host))
+    await chip.load(rx, engine=0)
+    await chip.load(dev, engine=1)
+    await chip.run(0, 1)
+    function = usb_dev.UsbFunction({(1, 0): USB_DEVICE_DESCRIPTOR})
+    outbox = bytearray(b"\x00")  # the address, 0
+
+    async def service() -> None:
+        got = {}
+        for engine in (0, 1):  # the receiver's bytes before usb_dev.s's events
+            status = await chip.status(engine)
+            got[engine] = (await chip.transfer(host.read(host.REG_FIFO, status.rx_level, engine)))[1:] \
+                if status.rx_level else b""
+        flags = (await chip.transfer(host.read(host.REG_FLAGS, 1, 0)))[1]
+        if flags:
+            await chip.transfer(host.write(host.REG_FLAGS, [flags], 0))
+        for kind, arg in function.take(got[0], got[1], flags):
+            if kind == "arm":
+                outbox.extend(arg)
+            else:
+                await chip.transfer(host.write(host.REG_CTRL, host.ctrl(stop=[0, 1])))
+                await chip.transfer(host.write(host.REG_CLEAR, [host.mask([0, 1])]))
+                await chip.transfer(host.write(host.REG_CTRL, host.ctrl(start=[0, 1])))
+                outbox[:] = bytes([arg])
+        room = (await chip.status(1)).tx_room
+        if outbox and room:
+            await chip.transfer(host.write(host.REG_FIFO, bytes(outbox[:room]), 1))
+            del outbox[:room]
+
+    async def run(gen):
+        usb_host.start(gen)
+        while not usb_host.done:
+            await service()
+        return usb_host.result
+
+    await run(usb_host.bus_reset(us=40))
+    assert await run(usb_host.get_descriptor(0, 1, 8)) == USB_DEVICE_DESCRIPTOR[:8]
+    assert await run(usb_host.set_address(0, 7)) == "ACK"
+    await run(usb_host.idle(20))  # the time a device has to take its new address
+    assert await run(usb_host.get_descriptor(7, 1, 18)) == USB_DEVICE_DESCRIPTOR
+    assert await run(usb_host.set_configuration(7, 1)) == "ACK"
+    function.reports.append(bytes([0, 0, 0x0B, 0, 0, 0, 0, 0]))
+    reply = "NAK"
+    while reply == "NAK":
+        reply = await run(usb_host.interrupt_in(7, 1))
+    assert reply == ("DATA0", bytes([0, 0, 0x0B, 0, 0, 0, 0, 0]))
+    assert usb_host.timeouts == 0 and function.address == 7 and function.configuration == 1
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")

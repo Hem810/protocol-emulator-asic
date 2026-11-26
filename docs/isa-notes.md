@@ -18,6 +18,8 @@ written, so the gaps show, and then fixes what was found:
   written against it unchanged (see "v4, frozen: CAN"). The PS/2 host and the 1-Wire
   controller were then rewritten to use the CRC unit (see "v4 in two older programs"), and
   the USB host and 1-Wire controller made more robust (see "Robustness, after the review of v4").
+  A low-speed USB device was then written against v4 frozen too, on two engines, with no change
+  (see "v4, frozen: a USB device").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -578,6 +580,8 @@ device leaves the CRC untouched, so it fails the check too, and the old byte-cou
   41,982 and 59.4% for v3 with the USB host, and 3.5 ns of setup slack at the slow corner
   instead of 4.7 ns, because the decision whether an instruction completes now includes the
   `watch` and CRC comparisons. Precheck and all 29 gate-level end-to-end tests passed.
+  The run on `b4a6d31`, with the same RTL, gave an identical layout and passed all 30, CAN
+  among them.
 
 ## v4, frozen: CAN
 
@@ -727,6 +731,76 @@ specification allows and slower (up to 8 us in standard mode), pass with the bus
 at the level that reads high. Each high phase starts with `wait 1, SCL`, the wait that also
 handles clock stretching, so a slow rise stretches the clock instead of shortening it.
 
+## v4, frozen: a USB device
+
+The other end of low-speed USB, written against v4 unchanged: a keyboard that a USB host
+enumerates and polls. The host side is `sw/pemu/usb_dev.py`; the test is a USB host modelled
+from the standard (`LowSpeedHost` in `sw/tests/bus_models.py`).
+
+What makes it hard is the turnaround. A device answers within 6.5 bit times of the host's EOP
+(7.5 with a captive cable), and it has to decide what to answer first: an ACK for a SETUP's or
+an OUT's data if the CRC16 is good, and for an IN to its address either the packet ready for
+that endpoint or a NAK. Anything for another address, or with a bad CRC5, gets nothing; behind a
+hub, other low-speed devices' packets reach it too. 4 us is less than an SPI round trip, so all
+of that is on the chip, and the chip's host only arms packets ahead of time.
+
+| Program | Instructions | Does |
+| --- | --- | --- |
+| `usb_dev_rx.s` | 64 (two blocks) | decodes every packet (the `usb_host.s` receiver, with a window of 8 ticks either side), checks its CRC16, gives the chip's host its bytes, and passes each bit to `usb_dev.s` |
+| `usb_dev.s` | 185 (six blocks) | follows the bits: sorts the PID, checks the address and the CRC5, picks endpoint 0 or 1, and answers with an ACK, a NAK or the armed packet; one byte per packet to the chip's host |
+
+Together they fill program memory, all eight blocks.
+
+*Why two engines.* One engine cannot hold it. Receiving takes the bit count (X), the 1s count
+for stuffing (Y), the ISR and the OSR's marker, as in `usb_host.s`. Checking a token's address
+needs the address to compare with as well, in X or Y, since `jmp xney` is the only compare. So
+the receiver decodes, and the other engine follows its bits on two internal pins: DBIT, the bit,
+and STB, which changes once it is there. It needs no NRZI or stuffing state of its own, and has
+X for its bit count, Y for the address, the ISR for the bits and the OSR for sorting the PID.
+A third pin, PKT, is high from the end of the SYNC to the end of the EOP, and as it falls DBIT
+says whether the CRC16 was good. These are uio pins, because an engine can read uio pins but
+not uo pins; three of them are outputs of the receiver, and one, EXPECT, is the other engine's
+side pin, a bit of state it keeps from a SETUP or OUT to the data after it. This is the
+"engine to engine" item from the open list below, done with pins and no new hardware: OR-ed
+outputs let the second engine raise PKT while it sends, which tells the receiver to leave the
+bus alone.
+
+*What the registers decided.*
+
+- The address stays in Y, so the transmitter cannot count 1s for stuffing. The chip's host
+  stuffs the packets it arms and gives them as bits, seven to a byte with a 1 above the last
+  (the `jmp osr` loop stops when only that 1 is left), and a 0 byte to end. The engine only
+  times them: 32 ticks a bit, a 0 toggling both lines.
+- Handshakes are made on the chip, and have no stuffing. Every handshake PID starts with a 0
+  bit, so the engine sends a 0 and then seven bits from a constant small enough for `set`
+  (0x69 for an ACK, 0x2D for a NAK). That keeps the ISR free.
+- The ISR holds the byte the engine reports for each packet, while it answers. It reports after
+  answering: when the report came first, the chip's host could restart the engines on reading
+  it (to take back a packet armed for a control transfer the USB host had given up on) while the
+  ACK was still going out.
+- The receiver gives every packet's bytes but cannot mark where one ends. The other engine's
+  report says how: 0 to 3 for a token (what it did with it), and for anything else 127 less the
+  number of bits after the PID, which it counts with `jmp xdec`.
+- The CRC5 needs no work of its own: the second engine's CRC unit is free, set to CRC5, and a
+  good token's 16 bits leave 0x06 in it.
+- The address is the 7 bits shifted into an emptied ISR, so the host gives it shifted left once.
+
+*What the tests found.* The USB host model found two mistakes. The receiver checked D+ and then
+D- while idle, so a K arriving between the two checks looked like an SE0, and it started two
+bits late; it now checks D+ again in the SE0 loop. And the report-before-answer one above. The
+mutation check then found that the receiver took an EOP straight after six 1s, from K, for the
+stuffed 0 that should come first (D+ falls either way), so it acknowledged a packet with a
+stuffing error; it now checks for SE0 on that path. Making room for that check in a full
+two-block receiver took four instructions from elsewhere: delays moved onto instructions it
+already had, and a bus reset during an EOP left to the idle loop, which finds resets anyway.
+
+*Limits.* One packet is armed at a time, so a report waiting for the next poll of endpoint 1
+holds up endpoint 0 (it gets NAKs) until then. Only bit 0 of the endpoint number is looked at,
+and the PID's check bits only for data and handshakes, by the chip's host. A packet armed for a
+control transfer the USB host gives up on can only be taken back by restarting both engines,
+and the chip's host must keep up with the FIFOs, as for the USB host. Receiving copes with a
+host clock 0.5% off and each transition up to about 70 ns out (the standard allows 25 ns).
+
 ## Still open
 
 - About 36% of the 8x4 area is left. Latches instead of flip-flops for program memory would
@@ -736,8 +810,8 @@ handles clock stretching, so a slow rise stretches the clock instead of shorteni
   step, off in the Tiny Tapeout configuration, was tried and did not clear them: they only
   show after detailed routing, so it was taken out again. They stay as warnings, about 29%
   over the limit at worst.
-- Engine to engine: FIFO chaining and waiting on another engine, if a program needs them. USB
-  did not.
+- Engine to engine: FIFO chaining and waiting on another engine. The USB device did with
+  pins what FIFO chaining would do (above); nothing has needed more.
 - No call and return, and no XOR beyond the CRC unit. The `misc` sub-opcodes 6-15 are free.
   The PS/2 host still repeats its receive and send loops.
 - A watch for one kind of edge, for CAN's resynchronisation (above), and a way to receive

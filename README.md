@@ -20,7 +20,7 @@ verified.
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
   and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 3.5 ns to
-  spare, and all 29 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
+  spare, and all 30 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
   `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
@@ -37,13 +37,16 @@ verified.
   search; the CRC8 checked on the chip), a PS/2 host (both ways, parity on the chip), an SWD debug probe (with a MEM-AP
   driver), a low-speed USB host (it enumerates a device and reads a keyboard; the chip
   recovers the clock, checks the CRC and answers the handshake, the host side does the rest)
-  and a CAN node (`can_tx.s` and `can_rx.s` on two engines: arbitration, bit stuffing, the CRC
-  and the acknowledgement on the chip). Each is tested against a bus model or against its
-  counterpart, all fourteen run on the chip, and they run side by side on the four engines.
+  a CAN node (`can_tx.s` and `can_rx.s` on two engines: arbitration, bit stuffing, the CRC
+  and the acknowledgement on the chip), and a low-speed USB device, a keyboard (`usb_dev_rx.s`
+  and `usb_dev.s` on two engines: the chip decodes the bus, checks the address and both CRCs and
+  answers within the turnaround; `sw/pemu/usb_dev.py` does the requests). Each is tested against
+  a bus model or against its counterpart, all sixteen run on the chip, and they run side by side on the four engines.
   SPI modes 1-3 and everything from JTAG to SWD were written after the instruction set was
   frozen and needed no change to it, and neither did running them four at a time. The USB host
   was the first to ask for more: v4 is what it asked for, and it runs every earlier program
-  unchanged. CAN was then written against v4 frozen, and needed no change either.
+  unchanged. CAN and the USB device were then written against v4 frozen, and needed no change
+  either.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
 

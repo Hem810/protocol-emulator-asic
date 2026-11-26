@@ -92,6 +92,24 @@ being right, the tests check:
   and comes again, even one whose CRC looks good up to the error: a search found such a
   packet), a bad CRC (not acknowledged, so it comes again), and a device unplugged during its
   EOP, which leaves the bus in SE0: the chip gives up within 8 bit times and raises flag 3.
+- **Low-speed USB device** (`test_usb_dev.py`, two engines on the chip model with
+  `pemu.usb_dev` as their host): a USB host model (`LowSpeedHost`) that drives transactions
+  and checks the device against the standard. It decodes the device's packets from the times
+  of their transitions with its own decoder and CRCs, and checks that the device answers 2 to
+  6.5 bit times after the host's EOP, that each transition is where the device's own bit clock
+  puts it, the SYNC, stuffing, PID, CRC16 and a whole number of bytes, and an EOP of 1.25 to
+  1.5 us; nobody may drive the bus while the other does. It can send a bad CRC5 or CRC16, leave
+  out stuffing, and leave the device's data without an ACK. Tests: enumeration as Linux does it
+  (a reset, 64 bytes of the device descriptor at address 0, another reset, SET_ADDRESS, the
+  descriptors, SET_CONFIGURATION), the HID report descriptor and SET_IDLE, keyboard reports
+  with NAKs between them, a report or a descriptor packet the host did not take going again
+  with the same toggle, requests it does not know stalled, tokens and data for five other
+  addresses ignored, a bad CRC5 to either endpoint and a bad CRC16 left unanswered, stuffing
+  errors (one where the EOP comes in place of the stuffed 0 after six 1s, so the CRC up to it
+  is good), keep-alives, a bus reset, a control read the host gives up on, a report that holds
+  up endpoint 0 until it is polled, gaps of 2 and 7 bit times between the host's packets, and
+  a host clock 0.5% off with each transition moved by up to 50 ns. The device answers 3.0 bit
+  times after the EOP, and its transitions are within a tick of its clock.
 
 ## Firmware on several engines
 
@@ -126,10 +144,12 @@ difference.
 
 Four kinds of run:
 
-- **The firmware.** Each of the fourteen programs, with its bus model attached, at its own clock
+- **The firmware.** Each of the fourteen programs that run alone, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
   three); the two SPI programs in all four modes. The I2C target is fed what it saw when the
-  I2C controller firmware talked to it in the emulator.
+  I2C controller firmware talked to it in the emulator. The USB device's two programs run
+  together, with `pemu.usb_dev` as their host and the USB host model on the bus: enumeration,
+  with the restart of both engines that a new address takes, a NAK and a report.
 - **Several engines at once:** the I2C controller and target on one chip; UART out and back,
   an SPI controller and WS2812 LEDs on four engines; and 30 sets of four random programs on
   four engines at once, sharing pins and fed by one host, compared at every clock. These must
@@ -174,7 +194,9 @@ chip's clock, and device models sit on the program's pins.
   device's ROM, the PS/2 host sends a command while the keyboard has keys to send, the SWD
   controller connects and writes and reads a debug register, the I2C controller reads a
   register from the I2C device with clock stretching on every bit, and the USB host resets a
-  device, reads its device descriptor and gives it an address. The UART receiver is fed
+  device, reads its device descriptor and gives it an address. The USB device, on two engines
+  with `pemu.usb_dev` as the chip's host, is enumerated by the USB host model and sends a
+  keyboard report. The UART receiver is fed
   bytes on `ui[3]`, the SPI target is driven by an SPI controller, and the I2C target is
   written to and read by the I2C controller firmware running in the emulator. A second
   program is loaded without a reset in between.
@@ -225,11 +247,11 @@ through `pemu_core.v`, whose own mutant is caught).
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 137 firmware
-mutants (27 of them in CAN, 21 in USB, 13 in PS/2 and 13 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+runs the tests. A change the tests do not catch is a gap in the tests. There are 176 firmware
+mutants (39 of them in the USB device, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-214 are caught. The 13 mutants in the modules with formal
+253 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.
@@ -316,6 +338,22 @@ Before those, the CAN bus model found three timing mistakes in the programs them
 receiver resynchronising on late recessive edges during arbitration, and the transmitter
 starting a few ticks after another node's SOF.
 
+The USB device, also on v4 frozen, found three gaps in its own tests and one in its program:
+
+- No token with a bad CRC5 went to endpoint 1, so a device that ignored the CRC5 there passed.
+- Nothing checked that another device's SETUP left the chip's host alone; a test now checks
+  that no control transfer starts from one.
+- No stuffing error came where the CRC was still good. Writing the test for that found the bug:
+  the receiver took an EOP straight after six 1s, from K, for the stuffed 0 that belongs before
+  it (both make D+ fall), so it acknowledged the packet. It now checks for SE0 there.
+- One mutant, which watched for the SYNC's bits 4 ticks late, survived because the receiver's
+  window is 8 ticks either side and copes; it was replaced by one that changes the behaviour.
+
+Before those, the USB host model found two mistakes (`docs/isa-notes.md`, "v4, frozen: a USB
+device"): an idle loop that checked D+ and then D-, so a K arriving between the two looked like
+an SE0, and reports pushed before the answer they described, so that a restart prompted by one
+could cut off an ACK.
+
 ## The Tiny Tapeout flow
 
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
@@ -377,7 +415,10 @@ gate-level netlist, the USB host among them (10 minutes of the gate-level run). 
 has been taken out again, so the configuration is the Tiny Tapeout default.
 
 Instruction set v4 (`4cf8933`) passed as well: precheck, no setup or hold violations, and all 29
-end-to-end tests on the gate-level netlist. Against v3 with the USB host (`c52ac3b`):
+end-to-end tests on the gate-level netlist. The next run (`b4a6d31`), with the same RTL and the
+CAN, 1-Wire CRC and unplugged-USB tests added, passed all 30 on the gate-level netlist, and its
+layout matched in all 195 of the flow's final metrics. The USB test took 15 minutes of the
+46-minute gate-level run, and CAN 8. v4 against v3 with the USB host (`c52ac3b`):
 
 - 48,531 cells instead of 41,982 (16% more), but only 7% more area (770,563 um2 of cells
   instead of 717,579), so utilisation went from 59.4% to 63.8%. Most of the new cells are

@@ -29,6 +29,7 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 
 from bus_models import (  # noqa: E402
     I2cTarget,
+    LowSpeedHost,
     OneWireBus,
     OneWireDevice,
     Ps2Device,
@@ -36,6 +37,7 @@ from bus_models import (  # noqa: E402
     SwdTarget,
     Tap,
     TapChain,
+    USB_CONFIG_DESCRIPTOR,
     USB_DEVICE_DESCRIPTOR,
     CanNode,
     UsbDevice,
@@ -44,7 +46,7 @@ from bus_models import (  # noqa: E402
     uart_line,
     uio_drive,
 )
-from pemu import can, host, isa, onewire, swd, usb  # noqa: E402
+from pemu import can, host, isa, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -596,6 +598,94 @@ async def test_usb_host(dut, clkdiv):
         raise AssertionError("an unplugged device was not reported")
     except usb.UsbError as error:
         assert "gone" in str(error)
+
+
+@cocotb.test()
+async def test_usb_device(dut):
+    """A low-speed USB device on two engines, usb_dev_rx.s and usb_dev.s, with pemu.usb_dev as their
+    host, against a USB host model: enumeration (with the restart a new address needs), a NAK, a report."""
+    start_clock(dut)
+    ls = Lockstep(dut, {0: load("usb_dev_rx.s", None), 1: load("usb_dev.s", None)}, label="usb device")
+    await ls.reset_and_load()
+    chip = ls.chip
+    usb_host = LowSpeedHost(tick_ns=1000 / 48, rate=1.004, jitter_ns=40, seed=3)
+    function = usb_dev.UsbFunction({(1, 0): USB_DEVICE_DESCRIPTOR, (2, 0): USB_CONFIG_DESCRIPTOR})
+    ops, outbox = deque(), deque(b"\x00")  # register writes to make; bytes for usb_dev.s (the address, 0)
+    got = {0: bytearray(), 1: bytearray()}
+    flags = 0
+
+    def lines(driven) -> tuple[int, int]:
+        oe, out = chip.uio_oe, chip.uio_out
+        if driven is not None:
+            assert not oe & 3, "the host and the device both drive the bus"
+            return driven
+        return tuple((out >> bit) & 1 if (oe >> bit) & 1 else idle for bit, idle in ((0, 0), (1, 1)))
+
+    async def clock() -> None:
+        nonlocal flags
+        driven = usb_host.drive()
+        dp, dm = lines(driven)
+        chip.uio_in = dp | (dm << 1)
+        dut.uio_in.value = chip.uio_in
+        r, t = chip.engines[0], chip.engines[1]
+        op, sel = None, False
+        if ops:
+            op, sel = ops.popleft(), True
+        elif r.flags:
+            flags |= r.flags
+            op = ("write", 0, host.REG_FLAGS, r.flags)
+        elif r.rx_fifo:  # the receiver's bytes before usb_dev.s's events
+            op = ("read", 0, host.REG_FIFO)
+        elif t.rx_fifo:
+            op = ("read", 1, host.REG_FIFO)
+        elif outbox and len(t.tx_fifo) < t.fifo_depth:
+            op = ("write", 1, host.REG_FIFO, outbox.popleft())
+        if op is None:
+            await ls.idle(1)
+        else:
+            value = await ls.access(op, sel=sel)
+            if sel:
+                dut.bus_sel.value = 0
+                chip.deselect()
+            if op[0] == "read":
+                got[op[1]].append(value)
+        ls._compare()
+        usb_host.step(*lines(driven))
+        if chip.clocks % 16 == 0 and not ops:
+            actions = function.take(bytes(got[0]), bytes(got[1]), flags)
+            got[0].clear()
+            got[1].clear()
+            flags = 0
+            for kind, arg in actions:
+                if kind == "arm":
+                    outbox.extend(arg)
+                else:  # restart both engines, then the new address
+                    ops.extend([("write", 0, host.REG_CTRL, host.ctrl(stop=[0, 1])[0]),
+                                ("write", 0, host.REG_CLEAR, host.mask([0, 1])),
+                                ("write", 0, host.REG_CTRL, host.ctrl(start=[0, 1])[0])])
+                    outbox.clear()
+                    outbox.append(arg)
+
+    async def run(gen):
+        usb_host.start(gen)
+        while not usb_host.done:
+            await clock()
+        return usb_host.result
+
+    await run(usb_host.bus_reset())
+    assert await run(usb_host.get_descriptor(0, 1, 18)) == USB_DEVICE_DESCRIPTOR
+    assert await run(usb_host.set_address(0, 3)) == "ACK"
+    for _ in range(320):
+        await clock()
+    assert await run(usb_host.get_descriptor(3, 2, 9)) == USB_CONFIG_DESCRIPTOR[:9]
+    assert await run(usb_host.set_configuration(3, 1)) == "ACK"
+    assert await run(usb_host.interrupt_in(3, 1)) == "NAK"
+    function.reports.append(b"\x00\x00\x04\x00\x00\x00\x00\x00")
+    for _ in range(320):
+        await clock()
+    assert await run(usb_host.interrupt_in(3, 1)) == ("DATA0", b"\x00\x00\x04\x00\x00\x00\x00\x00")
+    assert usb_host.timeouts == 0 and function.address == 3
+    assert all(2.5 <= gap <= 3.5 for gap in usb_host.response_gaps)  # the host jitters
 
 
 def can_frames_from(data: bytes, count: int) -> list:
