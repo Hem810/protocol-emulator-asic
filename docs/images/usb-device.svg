@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 480" width="760" height="480" role="img" aria-label="Block diagram and timeline. Engine 0 runs usb_dev_rx.s: it decodes the USB bus and checks the CRC16, giving the host each packet's bytes. It passes each bit to engine 1, running usb_dev.s, on three pins: PKT, STB and DBIT. Engine 1 checks the PID, address, endpoint and CRC5, keeps a bit of state on its side pin EXPECT, and answers on D+ and D- three bit times after the EOP with an ACK, a NAK or a packet the host armed. The timeline shows an IN token, its EOP, a 3 bit time gap and the DATA1 answer; PKT is raised by engine 0 during the token and by engine 1 while it answers.">
+<style>
+  svg { --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --ink3:#8a8984; --grid:#e4e3df;
+        --line:#c9c8c2; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --box:#f3f2ef; }
+  @media (prefers-color-scheme: dark) {
+    svg { --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --ink3:#8f8e88; --grid:#33322f;
+          --line:#4a4945; --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --box:#252523; }
+  }
+  text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }
+  .t2 { fill: var(--ink2); } .t3 { fill: var(--ink3); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .title { font-size: 15px; font-weight: 600; }
+  .lbl { font-size: 12px; } .sm { font-size: 11px; } .xs { font-size: 10px; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .axis { stroke: var(--line); stroke-width: 1; }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1; }
+</style>
+<rect width="760" height="480" rx="8" fill="var(--surface)"/>
+<text x="24" y="32" class="title">The USB device: a receiver, and an engine that answers, joined by three pins</text>
+<rect x="24" y="82" width="96" height="120" rx="6" class="box"/>
+<text x="72" y="104" class="lbl" text-anchor="middle" font-weight="600">USB bus</text>
+<text x="72" y="122" class="xs t2 mono" text-anchor="middle">D+ uio[0]</text>
+<text x="72" y="136" class="xs t2 mono" text-anchor="middle">D- uio[1]</text>
+<text x="72" y="160" class="xs t3" text-anchor="middle">the USB host</text>
+<text x="72" y="173" class="xs t3" text-anchor="middle">sends tokens</text>
+<text x="72" y="186" class="xs t3" text-anchor="middle">and data</text>
+<rect x="170" y="82" width="200" height="120" rx="6" class="box"/>
+<rect x="170" y="82" width="5" height="120" rx="2" fill="var(--s1)"/>
+<text x="184" y="102" class="lbl" font-weight="600">engine 0: usb_dev_rx.s</text>
+<text x="184" y="116" class="xs t3">64 instructions, 2 blocks</text>
+<text x="184" y="138" class="xs t2">a watch per bit: NRZI decoding</text>
+<text x="184" y="153" class="xs t2">drops the stuffed bits</text>
+<text x="184" y="168" class="xs t2">finds the EOP</text>
+<text x="184" y="183" class="xs t2">checks the CRC16</text>
+<rect x="530" y="82" width="206" height="120" rx="6" class="box"/>
+<rect x="530" y="82" width="5" height="120" rx="2" fill="var(--s2)"/>
+<text x="544" y="102" class="lbl" font-weight="600">engine 1: usb_dev.s</text>
+<text x="544" y="116" class="xs t3">185 instructions, 6 blocks</text>
+<text x="544" y="138" class="xs t2">follows the bits: PID, address,</text>
+<text x="544" y="153" class="xs t2">endpoint, CRC5 (its CRC unit)</text>
+<text x="544" y="168" class="xs t2">answers 3 bit times after the EOP:</text>
+<text x="544" y="183" class="xs t2">ACK, NAK, or the armed packet</text>
+<line x1="120" x2="170" y1="116" y2="116" class="axis" stroke-width="1.5"/>
+<path d="M163,112 L170,116 L163,120" fill="none" stroke="var(--line)" stroke-width="1.5"/>
+<path d="M633.0,82 V64 H72 V82" fill="none" stroke="var(--s2)" stroke-width="1.5"/>
+<path d="M68,75 L72,82 L76,75" fill="none" stroke="var(--s2)" stroke-width="1.5"/>
+<text x="300" y="58" class="xs t2">engine 1 drives D+ and D- only while it answers</text>
+<line x1="370" x2="530" y1="112" y2="112" class="axis" stroke-width="1.5"/>
+<path d="M523,108 L530,112 L523,116" fill="none" stroke="var(--line)" stroke-width="1.5"/>
+<text x="380" y="107" class="xs mono" font-weight="600">PKT</text>
+<text x="520" y="107" class="xs t3 mono" text-anchor="end">uio[2]</text>
+<line x1="370" x2="530" y1="142" y2="142" class="axis" stroke-width="1.5"/>
+<path d="M523,138 L530,142 L523,146" fill="none" stroke="var(--line)" stroke-width="1.5"/>
+<text x="380" y="137" class="xs mono" font-weight="600">STB</text>
+<text x="520" y="137" class="xs t3 mono" text-anchor="end">uio[3]</text>
+<line x1="370" x2="530" y1="172" y2="172" class="axis" stroke-width="1.5"/>
+<path d="M523,168 L530,172 L523,176" fill="none" stroke="var(--line)" stroke-width="1.5"/>
+<text x="380" y="167" class="xs mono" font-weight="600">DBIT</text>
+<text x="520" y="167" class="xs t3 mono" text-anchor="end">uio[4]</text>
+<text x="450.0" y="204" class="xs t3" text-anchor="middle">a bit, a strobe, a packet</text>
+<path d="M706,202 v14 h-40 v-14" fill="none" stroke="var(--s2)" stroke-width="1.5"/>
+<text x="736" y="230" class="xs t2" text-anchor="end"><tspan class="mono" font-weight="600">EXPECT</tspan> uio[5], its side pin:</text>
+<text x="736" y="243" class="xs t2" text-anchor="end">a SETUP or OUT came for it</text>
+<rect x="170" y="282" width="566" height="40" rx="6" class="box"/>
+<text x="186" y="307" class="lbl" font-weight="600">the chip's host, sw/pemu/usb_dev.py</text>
+<line x1="230" x2="230" y1="202" y2="282" class="axis" stroke-width="1.5"/>
+<text x="238" y="234" class="xs t2">↓ RX FIFO: each packet's</text>
+<text x="238" y="247" class="xs t2">bytes, PID first</text>
+<line x1="560" x2="560" y1="202" y2="282" class="axis" stroke-width="1.5"/>
+<text x="552" y="234" class="xs t2" text-anchor="end">one event per packet ↓</text>
+<text x="552" y="247" class="xs t2" text-anchor="end">armed packets ↑</text>
+<text x="24" y="362" class="lbl" font-weight="600">One IN answered with data</text>
+<rect x="120.0" y="376" width="201.6" height="22" rx="3" fill="var(--s1)" fill-opacity="0.18"/>
+<text x="220.8" y="391" class="xs" text-anchor="middle">IN token: SYNC, PID, address, CRC5</text>
+<rect x="321.6" y="376" width="25.2" height="22" rx="3" fill="var(--ink3)" fill-opacity="0.25"/>
+<rect x="372.0" y="376" width="361.2" height="22" rx="3" fill="var(--s2)" fill-opacity="0.22"/>
+<text x="552.6" y="391" class="xs" text-anchor="middle">DATA1: SYNC, PID, report, CRC16 … (the armed bits)</text>
+<text x="112" y="391" class="xs t2" text-anchor="end">bus</text>
+<text x="112" y="424" class="xs t2 mono" text-anchor="end">PKT</text>
+<path d="M111.6,426 L187.2,426 L187.2,412 L346.8,412 L346.8,426 L367.8,426 L367.8,412 L733.2,412" fill="none" stroke="var(--ink)" stroke-width="1.5"/>
+<text x="262.8" y="442" class="xs t3" text-anchor="middle">raised by engine 0</text>
+<text x="548.4" y="442" class="xs t3" text-anchor="middle">raised by engine 1: engine 0 leaves the bus alone</text>
+<path d="M346.8,370 V364 H372.0 V370" fill="none" stroke="var(--s3)" stroke-width="1.5"/>
+<text x="380.0" y="366" class="xs" fill="var(--s3)">3 bit times after the EOP (2 to 6.5 allowed)</text>
+<text x="24" y="466" class="xs t3">A bit is 32 ticks at 48 MHz. Engine 1 decides at the token's last bit; the host armed the packet before the IN came.</text>
+</svg>

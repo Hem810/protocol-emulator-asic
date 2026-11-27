@@ -142,7 +142,7 @@ settings, then a start. A single program goes on a different engine and at a dif
 in each test, and the blocks it does not use are given to random engines, which must make no
 difference.
 
-Four kinds of run:
+Five kinds of run:
 
 - **The firmware.** Each of the fourteen programs that run alone, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
@@ -163,6 +163,10 @@ Four kinds of run:
   ticks), each on a random engine at a random address. Settings, pin inputs and host behaviour
   are random too, including a careless host that writes to a full FIFO and reads from an empty
   one. Bits that an instruction ignores are randomised as well.
+- **Directed tests for what random programs do not reach:** WATCHes of 256, 255 and 1 ticks,
+  and the largest clock divider, 65,536 clocks a tick, then back to one, so that every bit of
+  the divider's counter and of its setting goes both ways (coverage found that no test had
+  used a divider above a few thousand).
 
 The random test keeps functional coverage counters and fails if any item was hit fewer than 50
 times: every instruction, every `jmp` condition both taken and not taken, each instruction
@@ -178,6 +182,12 @@ A failure prints the clock, the registers that differ, the programs and their se
 `test/test.py` uses only the chip's ports, so it also runs on the gate-level netlist. A host
 bit-bangs the SPI interface on `ui[5..7]` and `uo[7]`, with an SCK that is not aligned to the
 chip's clock, and device models sit on the program's pins.
+
+- **Every pin both ways:** a program reads `ui[0..7]` and `uio[0..7]` and drives `uo[0..6]`
+  and `uio[0..7]` while the host walks a 1 and a 0 across each, then lets the `uio` pins go;
+  and a flag from engines 1, 2 and 3 shows in the summary byte. Coverage found that the other
+  tests left fifteen of the top level's pin bits unused, so a swap of two pins in its wiring
+  (three mutants, below) went unnoticed.
 
 - **Host interface:** the ID and summary bytes at three SCK speeds (the fastest is 5.6 MHz,
   the limit of clk/8 is 6.25 MHz), settings read back for one engine and locked only while that
@@ -244,14 +254,51 @@ them as the `formal` group), including two that no simulation test can see: a re
 on the first clock of a reset, and a FIFO that ignores CLEAR (the end-to-end tests clear FIFOs
 through `pemu_core.v`, whose own mutant is caught).
 
+## Coverage
+
+`make coverage` (`test/coverage.py`) runs the end-to-end and lockstep tests again under
+Verilator with coverage on; they pass under it as under Icarus, so the RTL tests have two
+simulators. Verilator counts lines (statements), branches (each arm of an `if` or `case`),
+condition terms, and toggles (each bit of each signal going 0 to 1 and 1 to 0). The two
+suites put the RTL under different testbenches, so the script joins their points by position
+in the design (file, line, signal, and the hierarchy from the cluster or the chip's top down),
+and a point counts if either suite reached it. Generate loops are folded: the four engines'
+points are one set.
+
+| File | Lines | Branches | Condition terms | Toggles |
+| --- | --- | --- | --- | --- |
+| `pemu_cluster.v` | 17 of 17 | 14 of 14 | 34 of 34 | 1,134 of 1,134 |
+| `pemu_core.v` | 34 of 34 | 8 of 8 | 22 of 23 | 474 of 474 |
+| `pemu_engine.v` | 40 of 40 | 62 of 62 | 119 of 119 | 928 of 928 |
+| `pemu_fifo.v` | 1 of 1 | 6 of 6 | 9 of 9 | 134 of 134 |
+| `pemu_host.v` | 6 of 6 | 16 of 16 | 45 of 45 | 156 of 156 |
+| `pemu_progmem.v` | 2 of 2 | 8 of 8 | 7 of 7 | 136 of 136 |
+| `project.v` | 1 of 1 | | 3 of 4 | 235 of 238 |
+| all | 101 of 101 | 114 of 114 | 239 of 241 | 3,197 of 3,200 |
+
+The five points missed cannot be reached, and the script names them and fails on any other:
+Tiny Tapeout's `ena`, which the design ignores and the tests hold high; the cluster's `uo[7]`,
+which MISO replaces and no program may drive; and three terms of the two `_unused` sinks that
+tell the linter a signal is unused on purpose, constant by design.
+
+The first measurement found two gaps, both now closed:
+
+- No end-to-end test used fifteen of the top level's pin bits (`ui[0..2]` and `ui[4]` in,
+  `uio[4..7]` in, `uo[1..3]` and `uo[5..6]` out, `uio[6..7]` out), or raised a flag on engines 2
+  and 3. The lockstep tests use every pin, but on the cluster, below the top level's wiring and
+  input synchronisers. Three mutants that swap two pins in that wiring passed the other
+  end-to-end tests (checked with the new test left out); the new test catches all three.
+- No test had used a clock divider above a few thousand, so the counter's top five bits and
+  three bits of the setting never changed. The directed lockstep test above runs one at 65,536.
+
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
 runs the tests. A change the tests do not catch is a gap in the tests. There are 176 firmware
-mutants (39 of them in the USB device, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 18 host-interface mutants and 59 engine and cluster mutants (the engine's 27 from v2;
+mutants (39 of them in the USB device, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 21 host-interface mutants (3 of them swap two pins in the top level's wiring) and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-253 are caught. The 13 mutants in the modules with formal
+256 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.

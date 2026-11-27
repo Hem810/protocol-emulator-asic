@@ -19,3 +19,5 @@ __pycache__/
 sim_build/
 results.xml
 formal/logs/
+sim_build_coverage/
+coverage.dat

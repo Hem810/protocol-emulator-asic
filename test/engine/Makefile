@@ -8,7 +8,9 @@ SRC_DIR = $(CURDIR)/../../src
 
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v)
 VERILOG_SOURCES += $(CURDIR)/tb_cluster.v
+ifeq ($(SIM),icarus)
 COMPILE_ARGS    += -Wall -Wno-timescale
+endif
 SIM_BUILD        = sim_build
 TOPLEVEL         = tb_cluster
 

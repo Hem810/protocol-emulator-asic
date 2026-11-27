@@ -5,7 +5,7 @@ VENV := $(CURDIR)/.venv/bin
 
 SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
 
-.PHONY: test test-sw test-rtl formal mutation lint synth clean
+.PHONY: test test-sw test-rtl coverage formal mutation lint synth clean
 
 test: test-sw test-rtl
 
@@ -20,6 +20,11 @@ test-rtl:
 	cd test && $(VENV)/python -m cocotb_tools.check_results results.xml
 	PATH="$(VENV):$$PATH" $(MAKE) -C test/engine -B
 	cd test/engine && $(VENV)/python -m cocotb_tools.check_results results.xml
+
+# The end-to-end and lockstep tests again, under Verilator with coverage on: what of the RTL
+# they reach (lines, branches, condition terms and toggles)
+coverage:
+	$(VENV)/python test/coverage.py
 
 # Prove the properties in the RTL's `ifdef FORMAL` blocks with Yosys and Z3
 formal:
@@ -46,4 +51,5 @@ synth:
 clean:
 	rm -rf test/sim_build test/results.xml test/tb.fst test/__pycache__
 	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_cluster.fst
+	rm -rf test/engine/sim_build_coverage test/coverage.dat test/engine/coverage.dat
 	rm -rf formal/logs

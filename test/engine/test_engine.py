@@ -601,6 +601,25 @@ async def test_usb_host(dut, clkdiv):
 
 
 @cocotb.test()
+async def test_the_slowest_clock_divider(dut):
+    """clkdiv at its largest, 65,536 clocks a tick, so that every bit of the divider counts and
+    of its setting is set; then back to one clock a tick, which clears them again."""
+    start_clock(dut)
+    ls = Lockstep(dut, replace(assemble("pin toggle, uo0"), clkdiv=65536), label="slowest clock")
+    await ls.reset_and_load()
+    for _ in range(2):
+        await ls.tick()
+    assert ls.chip.uo_out & 1 == 0  # toggled twice
+    e = ls.engine
+    await ls.transaction(0, host.REG_CTRL, host.ctrl(stop=[e]))
+    await ls.transaction(e, host.REG_CLKDIV_L, [0, 0])
+    await ls.transaction(0, host.REG_CTRL, host.ctrl(start=[e]))
+    ls.prog = replace(ls.prog, clkdiv=1)
+    for _ in range(4):
+        await ls.tick()
+
+
+@cocotb.test()
 async def test_usb_device(dut):
     """A low-speed USB device on two engines, usb_dev_rx.s and usb_dev.s, with pemu.usb_dev as their
     host, against a USB host model: enumeration (with the restart a new address needs), a NAK, a report."""

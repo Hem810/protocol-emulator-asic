@@ -437,6 +437,57 @@ async def test_flags(dut):
     assert await chip.transfer(host.read(host.REG_FLAGS, 1, engine=1)) == bytes([0x00, 0x00])
 
 
+PINS = "\n".join(
+    [".order lsb",
+     "; Every pin both ways, so that every bit of the top level's wiring is used: a command byte",
+     "; of 1 reads ui[0..7] and uio[0..7], 2 drives uo[0..6] and uio[0..7] from the next two",
+     "; bytes, and anything else lets the uio pins go.",
+     "loop: pull", "jmp osr, read", "jmp osr, drive"]
+    + [f"pin float, uio{n}" for n in range(8)] + ["jmp loop"]
+    + ["read: in ui0"] + [f"in ui{n}" for n in range(1, 8)] + ["push"] + [f"in uio{n}" for n in range(8)]
+    + ["push", "jmp loop"]
+    + ["drive: pull"] + [f"out uo{n}" for n in range(7)] + ["pull"] + [f"out uio{n}" for n in range(8)]
+    + ["jmp loop"])
+
+
+@cocotb.test(timeout_time=20, timeout_unit="ms")
+async def test_every_pin_both_ways(dut):
+    """Each input bit read and each output bit driven, high then low, through the top level and
+    its input synchronisers; and a flag from each of the four engines in the summary byte."""
+    chip = Chip(dut)
+    await chip.reset()
+    await chip.start(assemble(PINS), engine=0)
+    walk = [1 << n for n in range(8)] + [0xFF ^ (1 << n) for n in range(8)] + [0]
+
+    for pattern in walk:  # ui[0..4]: ui[5..7] carry the SPI
+        for bit in range(5):
+            chip._ui(bit, (pattern >> bit) & 1)
+        ui, _ = await chip.exchange(b"\x01", 2)
+        assert ui & 0x1F == pattern & 0x1F, f"ui[0..4] {pattern & 0x1F:05b} read as {ui & 0x1F:05b}"
+    for pattern in walk:
+        dut.uio_in.value = pattern
+        _, uio = await chip.exchange(b"\x01", 2)
+        assert uio == pattern, f"uio {pattern:08b} read as {uio:08b}"
+    dut.uio_in.value = 0
+    for pattern in walk:
+        await chip.exchange(bytes([2, pattern & 0x7F, pattern]), 0)
+        await ClockCycles(dut.clk, 40)
+        assert int(dut.uo_out.value) & 0x7F == pattern & 0x7F
+        assert (int(dut.uio_out.value), int(dut.uio_oe.value)) == (pattern, 0xFF)
+    await chip.exchange(b"\x00", 0)
+    await ClockCycles(dut.clk, 40)
+    assert int(dut.uio_oe.value) == 0
+
+    for engine in (1, 2, 3):
+        await chip.start(assemble(f"flag {engine}\nhalt: jmp halt"), engine=engine)
+    await ClockCycles(dut.clk, 10)
+    assert (await chip.summary()).flagged == 0b1110
+    for engine in (1, 2, 3):
+        await chip.transfer(host.write(host.REG_FLAGS, [0xF], engine=engine))
+    assert (await chip.summary()).flagged == 0
+
+
+# --- firmware, end to end ------------------------------------------------------
 # --- firmware, end to end ------------------------------------------------------
 
 

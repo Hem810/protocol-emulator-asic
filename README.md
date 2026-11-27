@@ -24,6 +24,8 @@ verified.
   `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
+  tests reach every line and branch of the RTL and all but three toggles, none of which can
+  change (`make coverage`, under Verilator). The
   FIFOs, the program memory and the SPI interface are also proved formally against reference
   models, for every input sequence (`formal/run.py`).
 - **Software model (`sw/pemu/`)**: instruction set v4 (see `sw/pemu/isa.py`), an assembler, a
@@ -75,6 +77,7 @@ Needs Python 3.10+ and Icarus Verilog (`brew install icarus-verilog`).
 
     python3 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
     make test        # or: make test-sw / make test-rtl
+    make coverage    # the RTL tests again under Verilator, with line, branch and toggle coverage
     make formal      # prove the FIFO, memory and SPI interface properties (Yosys; Z3 comes from pip)
     make mutation    # break the RTL and firmware on purpose; the tests must notice
     make lint        # Verilator lint (brew install verilator)

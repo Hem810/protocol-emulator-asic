@@ -176,6 +176,12 @@ HOST = [
     ("pemu_host.v", "end else if (bus_reg != REG_FIFO && bus_reg < REG_PROG_DATA) begin",
      "end else if (bus_reg < REG_PROG_DATA) begin", "FIFO does not stay put"),
     ("pemu_host.v", "bus_engine <= byte_in[6:5];", "bus_engine <= 2'd0;", "the engine bits are ignored"),
+    ("project.v", "    ui_sync  <= ui_meta;", "    ui_sync  <= {ui_meta[7:3], ui_meta[1], ui_meta[2], ui_meta[0]};",
+     "ui[1] and ui[2] swapped on the way in"),
+    ("project.v", "    uio_sync <= uio_meta;", "    uio_sync <= {uio_meta[6], uio_meta[7], uio_meta[5:0]};",
+     "uio[6] and uio[7] swapped on the way in"),
+    ("project.v", "  assign uo_out = {host_miso, cluster_uo[6:0]};",
+     "  assign uo_out = {host_miso, cluster_uo[5], cluster_uo[6], cluster_uo[4:0]};", "uo[5] and uo[6] swapped"),
     ("pemu_host.v", "assign bus_rd    = data_done && is_read && rd_valid;", "assign bus_rd    = data_done && is_read;",
      "takes an RX byte the host never saw"),
 ]
