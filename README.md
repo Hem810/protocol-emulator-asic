@@ -20,7 +20,7 @@ verified.
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
   and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 3.5 ns to
-  spare, and all 30 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
+  spare, and all 31 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
   `docs/verification.md`.
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The

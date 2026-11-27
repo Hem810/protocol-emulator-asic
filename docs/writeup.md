@@ -37,8 +37,8 @@ tiles.
   - Three modules are proved formally.
   - A mutation check breaks the design and the firmware 255 ways, and every break is caught.
 - **It passes the Tiny Tapeout flow:** GDS and precheck, timing at 50 MHz with 3.5 ns to spare
-  at the slow corner, and all 30 end-to-end tests on the gate-level netlist, CAN among them
-  (the USB device's, the 31st, has not been through it yet). It uses 63.8% of the area.
+  at the slow corner, and all 31 end-to-end tests on the gate-level netlist, CAN and the USB
+  device among them. It uses 63.8% of the area.
 
 Everything here can be rerun from the repository: `make test`, `make formal`,
 `make mutation`. The rest of this document explains how the chip was built, and why.
@@ -415,8 +415,8 @@ coverage of engines fighting over the same pins.
 
 `test/test.py` uses only the chip's pins. An SPI host bit-bangs the interface with a clock that
 does not line up with the chip's, loads firmware, and talks to device models on the pins. The
-same tests run on the gate-level netlist from the Tiny Tapeout flow: 30 of 30 pass, the USB host
-and the CAN node among them.
+same tests run on the gate-level netlist from the Tiny Tapeout flow: 31 of 31 pass, the USB host,
+the USB device and the CAN node among them.
 
 ### 6.5 Formal proofs
 
@@ -490,13 +490,14 @@ with a 20 ns clock, precheck, and the end-to-end tests on the gate-level netlist
 | Precheck | passed | passed | passed | passed | passed | passed |
 | Setup and hold violations | none | none | none | none | none | none |
 | Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 4.7 ns | 3.5 ns |
-| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 30/30 |
+| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 31/31 |
 | Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 |
 | Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% |
 
-The v4 column is two runs. The first (`4cf8933`) passed the 29 tests there were then; the
-second (`b4a6d31`), with CAN and the later firmware, passed 30, and its layout matched the
-first in every one of the flow's 195 final metrics.
+The v4 column is three runs of the same RTL. The first (`4cf8933`) passed the 29 tests there
+were then; the second (`b4a6d31`), with CAN and the later firmware, passed 30, and its layout
+matched the first in every one of the flow's 195 final metrics; the third (`c31328b`), with
+the USB device, passed 31.
 
 ![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns.](images/flow-results.svg)
 

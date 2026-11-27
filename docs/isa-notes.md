@@ -581,7 +581,7 @@ device leaves the CRC untouched, so it fails the check too, and the old byte-cou
   instead of 4.7 ns, because the decision whether an instruction completes now includes the
   `watch` and CRC comparisons. Precheck and all 29 gate-level end-to-end tests passed.
   The run on `b4a6d31`, with the same RTL, gave an identical layout and passed all 30, CAN
-  among them.
+  among them, and the run on `c31328b` passed all 31, the USB device among them.
 
 ## v4, frozen: CAN
 

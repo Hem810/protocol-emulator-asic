@@ -418,7 +418,9 @@ Instruction set v4 (`4cf8933`) passed as well: precheck, no setup or hold violat
 end-to-end tests on the gate-level netlist. The next run (`b4a6d31`), with the same RTL and the
 CAN, 1-Wire CRC and unplugged-USB tests added, passed all 30 on the gate-level netlist, and its
 layout matched in all 195 of the flow's final metrics. The USB test took 15 minutes of the
-46-minute gate-level run, and CAN 8. v4 against v3 with the USB host (`c52ac3b`):
+46-minute gate-level run, and CAN 8. The run after (`c31328b`), still the same RTL, added the
+USB device and passed all 31; that test took 17 minutes of the hour the gate-level run took.
+v4 against v3 with the USB host (`c52ac3b`):
 
 - 48,531 cells instead of 41,982 (16% more), but only 7% more area (770,563 um2 of cells
   instead of 717,579), so utilisation went from 59.4% to 63.8%. Most of the new cells are
