@@ -40,13 +40,15 @@ from bus_models import (  # noqa: E402
     USB_CONFIG_DESCRIPTOR,
     USB_DEVICE_DESCRIPTOR,
     CanNode,
+    DaliController,
+    DaliGear,
     UsbDevice,
     Ws2812Chain,
     spi_controller_steps,
     uart_line,
     uio_drive,
 )
-from pemu import can, host, isa, onewire, swd, usb, usb_dev  # noqa: E402
+from pemu import can, dali, host, isa, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -705,6 +707,82 @@ async def test_usb_device(dut):
     assert await run(usb_host.interrupt_in(3, 1)) == ("DATA0", b"\x00\x00\x04\x00\x00\x00\x00\x00")
     assert usb_host.timeouts == 0 and function.address == 3
     assert all(2.5 <= gap <= 3.5 for gap in usb_host.response_gaps)  # the host jitters
+
+
+DALI_TICK_US = 1302 / 50  # the models count each engine tick as 26 us, whatever the clock divider
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[1, 3])
+async def test_dali_controller(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("dali.s", clkdiv), label="dali controller")
+    await ls.reset_and_load()
+    gear = [DaliGear(DALI_TICK_US, short_address=1, level=0x5A, reply_ms=10.4, rate=1.1, jitter_us=20, seed=1),
+            DaliGear(DALI_TICK_US, short_address=2, level=0xA5, reply_ms=5.6, rate=0.9, seed=2)]
+
+    async def exchange(command: bytes) -> bytes:
+        start = len(ls.received)
+        ls.send(command)
+        for _ in range(3000):
+            level = gear[0].drive() & gear[1].drive()
+            await ls.tick(uio=level)
+            chip = uio_drive(ls.emu, 0)
+            bus = level & (1 if chip is None else chip)
+            for g in gear:
+                g.step(bus)
+            if len(ls.received) >= start + 2:
+                return bytes(ls.received[start:start + 2])
+        raise AssertionError("no reply")
+
+    async def send(*data):
+        return await dali.drive_async(dali.Controller().send(*data), exchange)
+
+    assert await send(dali.short(1), dali.QUERY_ACTUAL_LEVEL) == 0x5A  # answered at 10.4 ms, 10% fast
+    assert await send(dali.short(2), dali.QUERY_ACTUAL_LEVEL) == 0xA5  # at 5.6 ms, 10% slow
+    assert await send(dali.short(2, command=False), 0x0F) is None
+    assert await send(dali.short(2), dali.QUERY_ACTUAL_LEVEL) == 0x0F
+    assert await send(dali.BROADCAST, dali.QUERY_CONTROL_GEAR_PRESENT) is dali.GARBLED_REPLY  # both at once
+    assert await send(0xC1, 0x00, 0x00) is None  # a 24-bit frame
+    assert await send(dali.short(7), dali.QUERY_ACTUAL_LEVEL) is None  # nobody
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[1, 3])
+async def test_dali_gear(dut, clkdiv):
+    start_clock(dut)
+    ls = Lockstep(dut, load("dali_gear.s", clkdiv), label="dali gear")
+    await ls.reset_and_load()
+    controller = DaliController(DALI_TICK_US, rate=1.08, jitter_us=20, seed=4, check_gear=False)
+    other = DaliGear(DALI_TICK_US, short_address=6, level=0x11, reply_ms=9.0, check_controller=False)
+    gear = dali.Gear(short_address=5)
+
+    async def run(gen):
+        controller.start(gen)
+        while not controller.done:
+            level = controller.drive() & other.drive()
+            flags = ls.emu.flags
+            await ls.tick(uio=level, clear_flags=flags)
+            if flags & 1:
+                gear.dropped()
+            chip = uio_drive(ls.emu, 0)
+            bus = level & (1 if chip is None else chip)
+            controller.step(bus)
+            other.step(bus)
+            while len(ls.received) >= 2:
+                ls.send(gear.take(bytes(ls.received[:2])))
+                del ls.received[:2]
+        return controller.result
+
+    assert await run(controller.send(dali.short(5), dali.QUERY_CONTROL_GEAR_PRESENT)) == dali.YES
+    assert await run(controller.send(dali.short(5, command=False), 0x77)) is None
+    assert await run(controller.send(dali.short(5), dali.QUERY_ACTUAL_LEVEL)) == 0x77
+    assert await run(controller.send(dali.short(6), dali.QUERY_ACTUAL_LEVEL)) == 0x11  # the other gear's
+    assert await run(controller.send(0xC1, 0x01, 0x02)) is None  # a 24-bit frame, dropped
+    assert await run(controller.send(dali.BROADCAST, dali.QUERY_CONTROL_GEAR_PRESENT)) == "garbled"
+    assert await run(controller.send(dali.short(5, command=False), 0x21, gap_ms=2.4)) is None
+    assert gear.level == 0x21
+    assert all(5.5 <= d <= 10.5 for d in controller.reply_delays)
 
 
 def can_frames_from(data: bytes, count: int) -> list:

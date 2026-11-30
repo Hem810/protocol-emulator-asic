@@ -16,13 +16,14 @@ tiles.
   LEDs, 1-Wire, PS/2, SWD, four engines at once and a low-speed USB host were written against
   it with no new instruction. USB showed where it was weakest (clock recovery took most of the
   program, and it could not check a CRC), so v4 adds a timed wait for a change and a CRC unit,
-  and nothing else. v4 was frozen in turn, and CAN and a low-speed USB device needed no change
-  either.
-- **What it runs:** sixteen programs, 838 instructions in all. UART both ways; SPI controller
+  and nothing else. v4 was frozen in turn, and CAN, a low-speed USB device and DALI needed no
+  change either.
+- **What it runs:** eighteen programs, 995 instructions in all. UART both ways; SPI controller
   and target in all four modes; I2C controller (100 and 400 kHz) and target; a JTAG probe; a
   WS2812 driver; a 1-Wire controller with ROM search; a PS/2 host; an SWD probe; a low-speed
-  USB host that enumerates a device; a low-speed USB device, a keyboard, on two engines; and a
-  CAN node on two engines. Several run at once, as long as they fit in the eight blocks of
+  USB host that enumerates a device; a low-speed USB device, a keyboard, on two engines; a CAN
+  node on two engines; and a DALI lighting controller and control gear, which on two engines
+  commission each other. Several run at once, as long as they fit in the eight blocks of
   program memory.
 - **What four engines make possible:** every engine reads the pins as the chip drives them, so
   engines can share one protocol (the CAN node, the USB device) or test each other: an I2C
@@ -36,7 +37,7 @@ tiles.
   - The chip is tested end to end through its pins, on the RTL and on the gate-level netlist.
   - Three modules are proved formally.
   - The tests reach every line and every branch of the RTL.
-  - A mutation check breaks the design and the firmware 258 ways, and every break is caught.
+  - A mutation check breaks the design and the firmware 287 ways, and every break is caught.
 - **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 3.5 ns to spare at the
   slow corner, and all 31 end-to-end tests of the last run on the gate-level netlist. It uses
   63.8% of the area.
@@ -129,7 +130,7 @@ full; this is the short version.
 | v1 | UART RX, SPI target, I2C target | a target waits on one pin but must notice a second (CS, or a STOP on SDA); `pull` could only block; no compare; no way to report an error; 32 instructions too few | v2: waits that give up (escape), `jmp empty` and `peek`, `jmp xney`, flags, 64 instructions |
 | v2, frozen | SPI modes 1-3, JTAG, WS2812, 1-Wire, PS/2, SWD | nothing stopped a protocol. Program memory ran out first (PS/2 takes 63 of 64), then registers, then small things (no no-op, no XOR) | v3: four engines and 256 instructions, the instructions unchanged |
 | v3 | low-speed USB host | it worked, but clock recovery took most of its 145 instructions (a copy of the receive loop for each line state, 18 polls unrolled), and with no XOR it could not check a CRC before the handshake was due | v4: `watch`, a timed wait for a change; `in timeout`; a CRC unit with `jmp crcok` |
-| v4, frozen | CAN node, USB device | nothing stopped them. Each needs two engines, having more state than one engine's four registers hold; a `watch` sees any edge, where CAN resynchronises on one kind | nothing yet |
+| v4, frozen | CAN node, USB device, DALI | nothing stopped them. Each needs two engines, having more state than one engine's four registers hold; a `watch` sees any edge, where CAN resynchronises on one kind | nothing yet |
 
 Each round paid for itself in the programs. From v0 to v1 the SPI controller went from 8 ticks
 a bit to 4, and the I2C controller from 10 instructions a bit to 4. From v1 to v2 the SPI
@@ -181,6 +182,7 @@ written against an instruction set that was not changed for them.
 | Low-speed USB host | `usb_host.s` | 145 on v3 (127 on v4) | none; it then showed what v4 should add |
 | CAN node, on v4 | `can_tx.s` and `can_rx.s`, on two engines | 64 and 126 | none |
 | Low-speed USB device, on v4 | `usb_dev_rx.s` and `usb_dev.s`, on two engines | 64 and 185 | none |
+| DALI controller and control gear, on v4 | `dali.s` and `dali_gear.s` | 80 and 77 | none |
 
 Most of the work is done by the general features: side-set for clocks, open-drain pins, `jmp
 osr` to read control bits from the host or test a computed bit, waits that give up, and `jmp
@@ -272,6 +274,45 @@ reports, ignores other addresses and bad CRCs, and copes with a host clock 0.5% 
 transitions up to about 70 ns out (the standard allows 25 ns). The model and the mutation
 check found three mistakes (section 6.8).
 
+### Adding a protocol: DALI, start to finish
+
+The protocols above show what the instruction set can do; this shows what adding one involves.
+DALI, the lighting bus of IEC 62386, came last, and was picked because it uses a line code
+nothing else here does: Manchester, with an edge in the middle of every bit. It was written
+against v4 frozen, like CAN and the USB device, as a controller and as control gear.
+
+1. **The standard's numbers.** What matters to a chip fits on a page: a half bit (Te) of 416.7
+   us; a transmitter's half bits 366.7 to 466.7 us, while a receiver must take 333.3 to 500
+   us; 2.4 ms of idle ends a frame; an answer starts 5.5 to 10.5 ms after the frame it answers.
+   IEC 62386-101 is not free, so these come from vendor notes that quote its tables
+   (`docs/isa-notes.md` says which). What none of them say, how long a controller waits for an
+   answer and what a garbled one means, became choices made in the open: the chip reports none,
+   a byte, or garbled, and the host decides.
+2. **A model of the other end, before the program.** `DaliGear` decodes frames by the
+   receiver's table, holds the controller to the transmitter's, answers the commands of IEC
+   62386-102 anywhere in the window, at any speed and jitter, and takes part in the random
+   address search. `DaliController` does the same from the other side. The two were tried on
+   each other first: the controller model gave three gear models short addresses.
+3. **Fitting it to an engine.** A tick of 26 us makes a half bit 16 ticks. Sending is a `jmp
+   osr` per bit. Receiving anchors on the middle edges: after one at tick d, the receiver table
+   puts the next 25.6 to 38.4 ticks later and any edge between bits at most 19.2 later, so one
+   `watch` from d+21 to d+39 sees only the next middle edge, and the level after it is the bit.
+   No instruction was missing: the controller is 80 instructions, the gear 77.
+4. **What got in the way.** Three mistakes, each found by a test: a `watch` takes its pin's
+   level on its first tick, so a start bit falling then was missed, and at the slowest speed a
+   receiver must take, its middle edge too (the controller now polls for the start bit); a
+   two-tick gap between watches lost answers that came at random times; and the gear waited 3
+   ms after a collision before listening again, when a controller may send after 2.4 ms. The
+   mutation check then found two gaps in the tests, now closed.
+5. **Every layer.** In the emulator, the controller against gear models and the gear against a
+   controller model; on the chip model, both programs on two engines sharing a pin with two
+   model gear, where the chip's controller gives all three short addresses, its own gear among
+   them; both in lockstep with the RTL; both end to end through the pins; and 29 mutants, all
+   caught.
+
+It was written and tested in one working session (section 9), and the instruction set was not
+touched.
+
 ## 4. The protocols
 
 | Protocol | Role | Settings tested | Tested against |
@@ -286,6 +327,7 @@ check found three mistakes (section 6.8).
 | SWD | probe | line reset, DPIDR, MEM-AP reads and writes, WAIT, FAULT, parity errors | a debug port model |
 | USB 1.1 low speed | host | enumeration, interrupt reports, NAKs, timeouts, bit stuffing both ways, clock and jitter tolerance, CRC checked on the chip, a device unplugged | a device model with its own decoder and CRCs |
 | USB 1.1 low speed | device (two engines): a keyboard | enumeration, reports, NAKs, stalls, other devices' packets, bad CRC5 and CRC16, stuffing errors, lost ACKs, keep-alives and resets, a host clock 0.5% off and jitter | a host model that checks the device's turnaround, timing, stuffing, CRCs and EOP |
+| DALI (IEC 62386) | controller and control gear | 16- and 24-bit forward frames, backward frames anywhere in the 5.5 to 10.5 ms window, half bits from 333 to 500 us and jitter, two gear answering at once, broken frames, the random address search, the chip commissioning its own gear | control gear and controller models that decode by the standard's receiver table and check the transmitter's |
 | CAN 2.0 | node (two engines) | 1 Mbit/s and 125 kbit/s; sends all four kinds of frame, receives standard data frames; arbitration both ways; a clock 1% off; bad CRC, stuff errors, error flags | CAN nodes modelled from the standard, which arbitrate and signal errors, and each other |
 
 Every program runs in the emulator, on the chip model, on the RTL in lockstep with the model,
@@ -305,7 +347,8 @@ and through the chip's pins end to end (on the gate-level netlist too).
 - **The chip tests itself.** The I2C controller and target run on two engines and talk over the
   chip's own SCL and SDA, with only pull-ups outside; so do the SPI controller and target, in
   all four modes. With every block in use, two CAN transmitters and a receiver arbitrate on
-  one pin, the lower ID winning each time. On a fabricated chip this checks the firmware with
+  one pin, the lower ID winning each time. And the DALI controller commissions the DALI gear on
+  the next engine, by the random address search. On a fabricated chip this checks the firmware with
   no other hardware.
 - **Loading while running.** The host can halt, load and restart one engine while the others
   keep running, and the chip makes sure it cannot write into a running engine's blocks.
@@ -325,15 +368,15 @@ and through the chip's pins end to end (on the gate-level netlist too).
 | How much of the RTL the tests reach | Verilator's line, branch, condition and toggle counts | `test/coverage.py` |
 | All of the above | deliberately broken RTL and firmware | `test/mutation.py` |
 
-The tests: 479 software tests, 48 lockstep tests, 32 end-to-end tests, three formal proofs, and
-258 mutants. The RTL tests pass on two simulators, Icarus Verilog and Verilator. All of it uses
+The tests: 506 software tests, 52 lockstep tests, 33 end-to-end tests, three formal proofs, and
+287 mutants. The RTL tests pass on two simulators, Icarus Verilog and Verilator. All of it uses
 open-source tools: Python, cocotb, Icarus Verilog, Verilator, Yosys and Z3.
 
 ### 6.2 Bus models
 
 Each protocol has a model of what sits at the other end, written from the standard: an SPI
 device, an I2C memory, JTAG TAPs, WS2812 LEDs, a 1-Wire bus with devices, a PS/2 keyboard, an
-SWD debug port, a USB device, a USB host, CAN nodes. They work from line levels and time, know
+SWD debug port, a USB device, a USB host, CAN nodes, DALI control gear and controllers. They work from line levels and time, know
 nothing about the firmware, and check the rules as well as the data: setup and hold times, bus
 timing, turnaround gaps, and nobody driving a line the other end drives. Each can misbehave on
 purpose (NAK, answer late, send a bad CRC, leave out bit stuffing, be unplugged), so the error
@@ -362,8 +405,8 @@ the largest clock divider.
 `test/test.py` uses only the chip's pins. An SPI host bit-bangs the interface with a clock that
 does not line up with the chip's, loads firmware, and talks to device models on the pins. The
 same tests run on the gate-level netlist from the Tiny Tapeout flow: in the last run 31 of 31
-passed, the USB host, the USB device and the CAN node among them. (The 32nd, which drives every
-pin, was added after it.)
+passed, the USB host, the USB device and the CAN node among them. (Two added since, one that
+drives every pin and one of DALI, have not been through it yet.)
 
 ### 6.5 Formal proofs
 
@@ -407,10 +450,10 @@ counted; a lockstep test now runs one at 65,536.
 ### 6.7 Testing the tests
 
 `test/mutation.py` makes one small change at a time to the RTL or a firmware program and runs
-the tests; a change that survives is a gap in the tests. There are 176 firmware mutants, 21 in
-the host interface and the top level, and 59 in the engines and cluster, and all 256 are
+the tests; a change that survives is a gap in the tests. There are 205 firmware mutants, 21 in
+the host interface and the top level, and 59 in the engines and cluster, and all 285 are
 caught. The 13 mutants in the modules with formal properties are also run against the proofs
-alone, and all are caught; two of them no simulation test can see, which makes 258 in all.
+alone, and all are caught; two of them no simulation test can see, which makes 287 in all.
 
 ### 6.8 What the verification found
 
@@ -422,13 +465,15 @@ Each of these was found by the process, not by reading code:
 | a 1-Wire bus model with a rise time | the 1-Wire controller left 6 us between slots, which a bus slower to rise than 5 us turns into less than the 1 us high the standard asks for; it now leaves 10, and works up to 8 us |
 | a USB device model with jitter | the USB host, after a decoding error, sent its next packet while the device was still sending |
 | a USB host model | in the USB device, an idle loop that could start decoding two bits late, and a report pushed before the answer it described, so a restart it prompted could cut off an ACK |
+| DALI gear models | the DALI controller could miss a start bit that fell on a watch's first tick, or between two watches, and so lose the whole answer |
+| the chip commissioning its own gear | the DALI gear waited longer after a collision than a controller may before its next frame, and missed that frame |
 | a CAN node model | three timing mistakes, each of which would have stopped a real network: an idle wait longer than the gap between frames, resynchronising on late edges during arbitration, and a SOF a few ticks behind another node's |
 | a formal proof | the host interface could make a register access on the first clock of a reset |
 | coverage | no end-to-end test used fifteen of the top level's pin bits, so two pins swapped in its wiring went unnoticed (section 6.6) |
 | mutation | an instruction in `jtag.s` that did nothing |
 | mutation | the USB device's receiver took an EOP straight after six 1s for the stuffed 0 that should come first, so it acknowledged a packet with a stuffing error; the test written to catch the mutant found it |
 | mutation | a USB host driver that asked again for ever when the device kept resending a packet |
-| mutation | fifteen gaps in the tests, each now closed: bus models too lenient, cases no test reached, a test that wrote the value already there (`docs/verification.md` lists them) |
+| mutation | seventeen gaps in the tests, each now closed: bus models too lenient, cases no test reached, a test that wrote the value already there (`docs/verification.md` lists them) |
 | the Tiny Tapeout flow | the write path to program memory, which fanned out to every word (section 7) |
 
 ### 6.9 What is not covered
@@ -491,7 +536,8 @@ About a third of the area is still free.
   RP2350, and `python -m pemu.image program.s` turns a program into an image for it.
 - **Protocol drivers on the host side:** `jtag.py` (IR and DR scans), `onewire.py` (ROM
   search, CRC), `swd.py` (DP and MEM-AP access), `usb.py` (the USB host's packets, CRCs and
-  control transfers), `usb_dev.py` (the USB device's requests and reports), `can.py` (frames).
+  control transfers), `usb_dev.py` (the USB device's requests and reports), `can.py` (frames),
+  `dali.py` (DALI commands, the random address search, and control gear's answers).
 
 ## 9. How AI was used
 
@@ -519,8 +565,9 @@ the sessions show that rule catching real errors:
   program sizes. Each was found by running the test and working out which side was wrong.
 - **Timing slips in hand-timed firmware.** In the USB host, two paths were a tick off. Checking
   the program tick by tick against its comments found them, before the tests did. In CAN, the
-  bus model found three timing mistakes that would each have stopped a real network, and in
-  the USB device the host model found two mistakes (section 6.8).
+  bus model found three timing mistakes that would each have stopped a real network; in the
+  USB device the host model found two, and in DALI the gear models and the chip commissioning
+  its own gear found three (section 6.8).
 - **Misremembered facts.** Two of four CRC5 values it recalled from a USB white paper were
   wrong. Checking against token bytes from real bus captures, and against a second CRC written
   a different way, settled which were right.
@@ -567,6 +614,8 @@ Not done yet:
   0 until the USB host polls for it. It has endpoints 0 and 1 only, does not check a token's
   PID check bits, and takes back a packet armed for an abandoned transfer only by restarting
   its engines.
+- DALI with several controllers: the controller does not watch for a collision while it sends,
+  and DALI-2's priorities are not done.
 - An SRAM macro instead of flip-flop program memory.
 - A run on the demo board, and a fast SPI for the board driver, which USB will need.
 
@@ -576,7 +625,7 @@ Not done yet:
 | --- | --- |
 | `src/` | RTL; the formal properties sit at the end of three of its files |
 | `sw/pemu/` | instruction set, assembler, emulator, chip model, host side, protocol drivers |
-| `sw/programs/` | the sixteen programs |
+| `sw/programs/` | the eighteen programs |
 | `sw/tests/` | bus models and the software tests |
 | `sw/board/` | the MicroPython driver for the demo board |
 | `test/` | end-to-end tests, lockstep tests (`test/engine/`), the coverage and mutation checks |

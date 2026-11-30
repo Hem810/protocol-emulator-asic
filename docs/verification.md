@@ -92,6 +92,25 @@ being right, the tests check:
   and comes again, even one whose CRC looks good up to the error: a search found such a
   packet), a bad CRC (not acknowledged, so it comes again), and a device unplugged during its
   EOP, which leaves the bus in SE0: the chip gives up within 8 bit times and raises flag 3.
+- **DALI** (`test_dali.py`): a DALI control gear model (`DaliGear`, from IEC 62386-101 and
+  -102) and a controller model (`DaliController`), on a bus any device pulls low. Both decode
+  frames with a receiver that follows the standard's receiver table (half bits 333.3 to 500 us,
+  double half bits 666.7 to 1000 us, 2.4 ms of idle to end a frame) and hold the other side to
+  the transmitter table (366.7 to 466.7 us, 733.3 to 933.3 us). The gear model checks a
+  controller's spacing (22 Te between forward frames, 2.4 ms after a backward frame), answers 5.5
+  to 10.5 ms after a frame, at any speed and jitter asked for, and does the random address
+  search; the controller model checks that an answer starts 5.5 to 10.5 ms after its frame.
+  The gear model can leave an edge out of an answer. Tests of the controller: queries and
+  levels; answers at both ends of the window; a gear 10% fast and slow with jitter, and at the
+  ends of what a receiver must take (half bits of 333 and 500 us); two gear answering at once,
+  at the same time (a good frame) and at different times (garbled); an answer with an edge
+  missing; a 24-bit frame; and commissioning four gear by the random address search. Tests of
+  the gear: answers and levels, timed by the controller model; a controller off speed and
+  jittery; 24-bit frames (one whose first 16 bits are a query to this gear), and other gear's
+  answers, dropped; a frame 2.4 ms after a collision; a host that answers late, and one that
+  answers part way through the window; being commissioned beside two model gear. And the two
+  programs on one chip model, sharing a pin with two model gear: the chip's controller gives all
+  three short addresses, its own gear among them.
 - **Low-speed USB device** (`test_usb_dev.py`, two engines on the chip model with
   `pemu.usb_dev` as their host): a USB host model (`LowSpeedHost`) that drives transactions
   and checks the device against the standard. It decodes the device's packets from the times
@@ -163,6 +182,9 @@ Five kinds of run:
   ticks), each on a random engine at a random address. Settings, pin inputs and host behaviour
   are random too, including a careless host that writes to a full FIFO and reads from an empty
   one. Bits that an instruction ignores are randomised as well.
+- **DALI:** the controller against two model gear, one 10% fast answering at 10.4 ms and one
+  10% slow at 5.6 ms, and the gear against a controller model and another gear, each at one and
+  three clocks per tick.
 - **Directed tests for what random programs do not reach:** WATCHes of 256, 255 and 1 ticks,
   and the largest clock divider, 65,536 clocks a tick, then back to one, so that every bit of
   the divider's counter and of its setting goes both ways (coverage found that no test had
@@ -183,6 +205,9 @@ A failure prints the clock, the registers that differ, the programs and their se
 bit-bangs the SPI interface on `ui[5..7]` and `uo[7]`, with an SCK that is not aligned to the
 chip's clock, and device models sit on the program's pins.
 
+- **DALI:** the controller on engine 0 and the gear on engine 1, on one pin with a model gear,
+  at ten times DALI's speed: the controller queries and sets the chip's own gear, and both gear
+  answer a broadcast at once.
 - **Every pin both ways:** a program reads `ui[0..7]` and `uio[0..7]` and drives `uo[0..6]`
   and `uio[0..7]` while the host walks a 1 and a 0 across each, then lets the `uio` pins go;
   and a flag from engines 1, 2 and 3 shows in the summary byte. Coverage found that the other
@@ -294,11 +319,11 @@ The first measurement found two gaps, both now closed:
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 176 firmware
-mutants (39 of them in the USB device, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 21 host-interface mutants (3 of them swap two pins in the top level's wiring) and 59 engine and cluster mutants (the engine's 27 from v2;
+runs the tests. A change the tests do not catch is a gap in the tests. There are 205 firmware
+mutants (39 of them in the USB device, 29 in DALI, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 21 host-interface mutants (3 of them swap two pins in the top level's wiring) and 59 engine and cluster mutants (the engine's 27 from v2;
 20 for v3: the shared pins, the program memory blocks and their held writes, the start address
 and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-256 are caught. The 13 mutants in the modules with formal
+285 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught.
@@ -395,6 +420,12 @@ The USB device, also on v4 frozen, found three gaps in its own tests and one in 
   it (both make D+ fall), so it acknowledged the packet. It now checks for SE0 there.
 - One mutant, which watched for the SYNC's bits 4 ticks late, survived because the receiver's
   window is 8 ticks either side and copes; it was replaced by one that changes the behaviour.
+
+DALI found two gaps in its tests, both closed: no backward frame with an edge missing, so a
+controller that carried on without a bit's middle edge passed; and no 24-bit frame whose third
+byte starts with a 1, the one case where gear that stopped at 16 bits would have taken a frame
+as its own. Its models had found three mistakes in the programs before that (`docs/isa-notes.md`,
+"v4, frozen: DALI").
 
 Before those, the USB host model found two mistakes (`docs/isa-notes.md`, "v4, frozen: a USB
 device"): an idle loop that checked D+ and then D-, so a K arriving between the two looked like

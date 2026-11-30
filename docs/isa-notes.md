@@ -19,7 +19,8 @@ written, so the gaps show, and then fixes what was found:
   controller were then rewritten to use the CRC unit (see "v4 in two older programs"), and
   the USB host and 1-Wire controller made more robust (see "Robustness, after the review of v4").
   A low-speed USB device was then written against v4 frozen too, on two engines, with no change
-  (see "v4, frozen: a USB device").
+  (see "v4, frozen: a USB device"), and then DALI, a line code no earlier program used (see
+  "v4, frozen: DALI").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -800,6 +801,66 @@ and the PID's check bits only for data and handshakes, by the chip's host. A pac
 control transfer the USB host gives up on can only be taken back by restarting both engines,
 and the chip's host must keep up with the FIFOs, as for the USB host. Receiving copes with a
 host clock 0.5% off and each transition up to about 70 ns out (the standard allows 25 ns).
+
+## v4, frozen: DALI
+
+DALI (IEC 62386, the lighting bus) was chosen as a test of a kind the other protocols had not
+been: Manchester coding, where every bit has an edge in its middle and the receiver must tell
+those edges from the ones between bits. Written against v4 unchanged, as a controller
+(`dali.s`) and as control gear (`dali_gear.s`); the host sides are `pemu.dali.Controller`
+(commands, and giving gear short addresses by the random address search) and `pemu.dali.Gear`.
+
+| Program | Instructions | Does |
+| --- | --- | --- |
+| `dali.s` | 80 (three blocks) | sends 16- and 24-bit forward frames; listens 12.4 ms for a backward frame and reports none, a byte, or a garbled one; keeps forward frames 13.5 ms apart |
+| `dali_gear.s` | 77 (three blocks) | receives 16-bit forward frames for its host, drops anything else, and sends the answer its host gives 5.5 to 9.5 ms after the frame |
+
+*The numbers, and where they come from.* IEC 62386-101 itself is not free. The bit timing is
+from its edition 2 tables 16, 18 and 19 as Renesas's application note R01AN4653 quotes them: a
+transmitter's half bit is 366.7 to 466.7 us and its double half bit 733.3 to 933.3 us; a
+receiver must take 333.3 to 500 us and 666.7 to 1000 us, and 2.4 ms of idle bus as the end of a
+frame. The encoding (a 1 is low then high, MSB first, a start bit of 1) and the 5.5 to 10.5 ms
+reply window are from Microchip's TB3200 and Beckhoff's EL6821 pages; 22 Te between forward
+frames and 2.4 ms after a backward frame from Microchip's AN1465 and TB3200; the command codes
+from Microchip, Beckhoff and a CTU thesis, which agree. Two things none of the readable sources
+say: how long a controller waits before deciding nothing answered, and what to do with a garbled
+backward frame. So the chip waits 12.4 ms (the latest an answer may start, 10.5 ms, and some
+margin), reports a garbled frame apart from a good one and from none, and leaves the meaning to
+the host: the address search counts a garbled answer to COMPARE as a yes, since several gear
+answer at once.
+
+*Fitting it to an engine.* At 50 MHz, `.clkdiv 1302` makes a tick 26.04 us and a half bit 16
+ticks. Sending is a `jmp osr` per bit and two levels of 16 ticks. Receiving anchors on the
+middle edges: after one seen at tick d, the next comes 25.6 to 38.4 ticks later by the receiver
+table, and any edge between bits 12.8 to 19.2 ticks later, so one `watch` from d+21 to d+39
+sees the next middle edge and nothing else, and the level after it is the bit. The same 19-tick
+timeout serves the gear's wait for the bus to settle, three watches long; there is one timeout
+per program.
+
+*What got in the way, and what the tests found.* Each of these was a real mistake, found by a
+test:
+
+- The controller first looked for the start of a backward frame with a chain of watches. A
+  watch takes the pin's level on its first tick, so a start bit that fell on that tick was
+  missed, and at the slowest speed a receiver must take (half bits of 500 us) its middle edge
+  came after the watch gave up too. The gear model, answering at the slowest speed, found it;
+  the controller now looks every 4 ticks instead, which has no blind spot. An earlier version of
+  the same loop had a two-tick gap between its watches, which the gear model's random reply
+  times found.
+- The gear, after a frame it could not use (another gear's answer colliding with its own),
+  waited for 3 ms of quiet before listening again. A controller may send its next frame 2.4 ms
+  after a backward frame, so the gear missed it: found when the chip's controller commissioned
+  the chip's own gear and two model gear, and then pinned down by a test that sends at exactly
+  2.4 ms. It now waits two watches, 1 to 1.5 ms, which is still as long as the longest gap
+  inside a frame.
+- The mutation check found two gaps in the tests: no backward frame with an edge missing (the
+  gear model can now leave one out), and no 24-bit frame whose third byte starts with a 1, the
+  case where the gear could take the first 16 bits as a frame of its own.
+
+*Limits.* The controller does not watch for a collision while it sends, so it is for a bus with
+one controller; DALI-2's priorities for several controllers are not done. The gear's host must
+answer within about 9 ms of each frame. Both take three blocks; together with anything else they
+fit in the eight, but not beside the USB device.
 
 ## Still open
 

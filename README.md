@@ -42,13 +42,15 @@ verified.
   a CAN node (`can_tx.s` and `can_rx.s` on two engines: arbitration, bit stuffing, the CRC
   and the acknowledgement on the chip), and a low-speed USB device, a keyboard (`usb_dev_rx.s`
   and `usb_dev.s` on two engines: the chip decodes the bus, checks the address and both CRCs and
-  answers within the turnaround; `sw/pemu/usb_dev.py` does the requests). Each is tested against
-  a bus model or against its counterpart, all sixteen run on the chip, and they run side by side on the four engines.
+  answers within the turnaround; `sw/pemu/usb_dev.py` does the requests), and DALI, the lighting
+  bus, as a controller and as control gear (`dali.s` and `dali_gear.s`: Manchester coding both
+  ways; `sw/pemu/dali.py` gives gear short addresses by the random address search). Each is
+  tested against a bus model or against its counterpart, all eighteen run on the chip, and they run side by side on the four engines.
   SPI modes 1-3 and everything from JTAG to SWD were written after the instruction set was
   frozen and needed no change to it, and neither did running them four at a time. The USB host
   was the first to ask for more: v4 is what it asked for, and it runs every earlier program
-  unchanged. CAN and the USB device were then written against v4 frozen, and needed no change
-  either.
+  unchanged. CAN, the USB device and DALI were then written against v4 frozen, and needed no
+  change either.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
 

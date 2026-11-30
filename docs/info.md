@@ -147,6 +147,11 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
   on `uio[1]`, each through a 27 ohm resistor, with a 1.5k pull-up on D- to 3.3 V; the host
   brings the pull-downs. `uio[2..5]` carry signals between the two engines and must be left
   unconnected. Run the chip at 48 MHz; the two programs fill all of program memory.
+- DALI: the bus needs a DALI transceiver (it runs at about 16 V); give the chip its transmit
+  input on `uio[0]` (open drain: pulled low to pull the bus low) and its receive output on
+  `uio[0]` too, or on an input with `-D RX=ui0`. Without one, `uio[0]` with a pull-up is a
+  logic-level bus, and the controller (`dali.s`) and gear (`dali_gear.s`) on two engines talk
+  there. 1200 bit/s at 50 MHz.
 - CAN: a 3.3 V transceiver, its TXD on `uio[0]` (open drain, with a pull-up) and its RXD on an
   input (`-D RX=ui0` for both programs). Both CAN programs drive the same TX pin; the
   transmitter raises `uio[1]` while it sends, which the receiver reads. Without a transceiver,

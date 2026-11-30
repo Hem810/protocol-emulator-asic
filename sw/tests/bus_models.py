@@ -1952,3 +1952,376 @@ def _can_stuff(bits: list[int]) -> list[int]:
             out.append(1 - bit)
             run, level = 1, 1 - bit
     return out
+
+
+# --- DALI ----------------------------------------------------------------------
+#
+# DALI (IEC 62386): a two-wire bus that idles high and that any device pulls low
+# (a wired AND); 1200 bit/s, Manchester coded, MSB first. A half bit (Te) is
+# 416.7 us. A 1 is low then high, a 0 high then low; a frame starts with a 1.
+# Timing limits (IEC 62386-101 ed.2, tables 16, 18 and 19 as quoted in Renesas
+# R01AN4653; the reply window from Microchip TB3200 and Beckhoff's EL6821 docs):
+
+DALI_TE_US = 1e6 / 2400
+DALI_TX_HALF = (366.7, 466.7)  # what a transmitter may send as a half bit, us
+DALI_TX_DOUBLE = (733.3, 933.3)
+DALI_TX_STOP_US = 2450  # a transmitter's stop condition, at least
+DALI_RX_HALF = (333.3, 500.0)  # what a receiver must take as a half bit
+DALI_RX_DOUBLE = (666.7, 1000.0)
+DALI_RX_STOP_US = 2400  # a receiver takes this much idle as the end of a frame
+DALI_REPLY_MS = (5.5, 10.5)  # forward frame end to backward frame start
+DALI_AFTER_BACKWARD_MS = 2.4  # backward frame end to the next forward frame, at least
+DALI_FORWARD_GAP_MS = 22 * DALI_TE_US / 1000  # forward to forward, at least (9.17 ms)
+DALI_YES = 0xFF
+
+
+def dali_halves(bits: list[int]) -> list[int]:
+    """The levels of a frame's half bits, the start bit first."""
+    return [level for bit in [1] + bits for level in ((0, 1) if bit else (1, 0))]
+
+
+def dali_schedule(start_us: float, bits: list[int], half_us: float, rng=None, jitter_us: float = 0.0) -> list:
+    """(time, level) for each change of a frame's waveform, then (end, None) once it is over."""
+    halves = dali_halves(bits) + [1]
+    out, level = [], 1
+    for n, half in enumerate(halves):
+        if half != level:
+            jitter = rng.uniform(-jitter_us, jitter_us) if rng and n else 0.0
+            out.append((start_us + n * half_us + jitter, half))
+            level = half
+    out.append((start_us + (len(halves) - 1) * half_us, None))
+    return out
+
+
+class DaliReceiver:
+    """Decodes frames from the bus level, sampled once a tick, as IEC 62386-101
+    asks of a receiver: each time between edges must be a half bit (333.3 to
+    500 us) or a double half bit (666.7 to 1000 us), and 2.4 ms of idle bus
+    ends a frame. With `transmitter=True` it also holds the frame to what a
+    transmitter may send (366.7 to 466.7 us, 733.3 to 933.3 us): it raises
+    AssertionError when a frame is not, or, with `transmitter="record"`, lists
+    the widths that were not in `outside` for the caller to judge.
+
+    `step(bus, now)` returns a finished frame, (bits, first edge, last edge), a
+    frame that broke the timing as (None, first edge, last edge), or None."""
+
+    def __init__(self, transmitter: bool = False, level: int = 1):
+        self.transmitter = transmitter
+        self._edges: list[float] = []
+        self._level = level  # the bus level it starts from
+        self.outside: list[float] = []  # the last frame's widths outside a transmitter's limits
+
+    @property
+    def busy(self) -> bool:
+        return bool(self._edges)
+
+    def step(self, bus: int, now: float):
+        if bus != self._level:
+            self._level = bus
+            if self._edges or bus == 0:
+                self._edges.append(now)
+            return None
+        if self._edges and bus == 1 and now - self._edges[-1] >= DALI_RX_STOP_US:
+            edges, self._edges = self._edges, []
+            return self._decode(edges), edges[0], edges[-1]
+        return None
+
+    def _decode(self, edges: list[float]):
+        halves, level = [], 0
+        self.outside = []
+        for a, b in zip(edges, edges[1:]):
+            width = b - a
+            if DALI_RX_HALF[0] <= width <= DALI_RX_HALF[1]:
+                n, limits = 1, DALI_TX_HALF
+            elif DALI_RX_DOUBLE[0] <= width <= DALI_RX_DOUBLE[1]:
+                n, limits = 2, DALI_TX_DOUBLE
+            else:
+                return None
+            if not limits[0] <= width <= limits[1]:
+                self.outside.append(width)
+                assert self.transmitter is not True, f"{a:.0f} us: a {'half' if n == 1 else 'double'} bit of {width:.0f} us"
+            halves += [level] * n
+            level ^= 1
+        if len(halves) % 2:
+            halves.append(1)  # the last bit's second half, high, runs into the idle bus
+        pairs = [tuple(halves[i:i + 2]) for i in range(0, len(halves), 2)]
+        if not pairs or pairs[0] != (0, 1) or any(p not in ((0, 1), (1, 0)) for p in pairs):
+            return None
+        return [1 if p == (0, 1) else 0 for p in pairs[1:]]
+
+
+def _dali_bits(value: int, width: int) -> list[int]:
+    return [(value >> (width - 1 - i)) & 1 for i in range(width)]
+
+
+def _dali_value(bits: list[int]) -> int:
+    return int("".join(map(str, bits)), 2)
+
+
+class DaliGear:
+    """A DALI control gear (a lamp), from IEC 62386-102: the part of it that a
+    controller's frames reach.
+
+    Each tick: `drive()` (0 to pull the bus low, 1 to let go), then `step(bus)`
+    with the bus level. Times in us.
+
+    It takes 16-bit forward frames: direct arc power (the address byte's last
+    bit 0), and the commands OFF, RECALL MAX LEVEL, RECALL MIN LEVEL, QUERY
+    STATUS, QUERY CONTROL GEAR PRESENT, QUERY ACTUAL LEVEL, QUERY MAX LEVEL and
+    QUERY MIN LEVEL, to its short address, to all, or to all with no short
+    address; and the special commands that give it a short address: TERMINATE,
+    DTR0, INITIALISE and RANDOMISE (each only when sent twice within 100 ms),
+    COMPARE, WITHDRAW, SEARCHADDRH/M/L, PROGRAM SHORT ADDRESS, VERIFY SHORT
+    ADDRESS and QUERY SHORT ADDRESS. It ignores 8- and 24-bit frames.
+
+    It answers `reply_ms` after the forward frame's last edge (by default
+    anywhere in 5.5 to 10.5 ms, at random), at `rate` times 1200 bit/s, each
+    edge moved by up to `jitter_us`; the next `broken` answers leave out one
+    edge. It checks the controller: its frames'
+    timing against what a transmitter may send, at least 9.17 ms (22 Te)
+    between forward frames, and 2.4 ms after a backward frame. `log` lists
+    what it received and sent.
+    """
+
+    def __init__(self, tick_us: float, short_address: int | None = None, random_address: int | None = None,
+                 reply_ms: float | None = None, rate: float = 1.0, jitter_us: float = 0.0, seed: int = 0,
+                 level: int = 0, check_controller: bool = True, broken: int = 0):
+        self.tick_us = tick_us
+        self.broken = broken  # answers still to send with one middle edge left out
+        self.short_address = short_address
+        self.random_address = random_address if random_address is not None else 0xFFFFFF
+        self.reply_ms, self.rate, self.jitter_us = reply_ms, rate, jitter_us
+        self.level, self.max_level, self.min_level = level, 254, 1
+        self.search_address = 0xFFFFFF
+        self.dtr0 = 0
+        self.initialising = False
+        self.withdrawn = False
+        self.log: list[str] = []
+        self.now = 0.0
+        self._rng = __import__("random").Random(seed)
+        self._rx = DaliReceiver(transmitter="record")
+        self.check_controller = check_controller
+        self._tx: list = []
+        self._drive = 1
+        self._last_forward_end = -1e9
+        self._last_backward_end = -1e9
+        self._previous = None  # (frame, its last edge) for commands sent twice
+
+    def drive(self) -> int:
+        return self._drive
+
+    def step(self, bus: int) -> None:
+        while self._tx and self._tx[0][0] <= self.now + 1e-6:
+            level = self._tx.pop(0)[1]
+            self._drive = 1 if level is None else level
+        if self._tx:  # sending: our own frame is not one to decode
+            self._rx = DaliReceiver(transmitter="record", level=bus)
+        else:
+            done = self._rx.step(bus, self.now)
+            if done:
+                self._frame(*done)
+        self.now += self.tick_us
+
+    # --- frames ----------------------------------------------------------
+
+    def _frame(self, bits, first: float, last: float) -> None:
+        if bits is None:
+            self.log.append("framing error")
+            self._previous = None
+            return
+        if len(bits) == 8:  # another gear's backward frame
+            self._last_backward_end = last
+            return
+        if len(bits) != 16:
+            self.log.append(f"{len(bits)}-bit frame ignored")
+            self._previous = None
+            return
+        if self.check_controller:
+            assert not self._rx.outside, f"{first:.0f} us: a forward frame with edges {self._rx.outside} us apart"
+            gap = (first - self._last_forward_end) / 1000
+            assert gap >= DALI_FORWARD_GAP_MS - 0.05, f"{first:.0f} us: forward frames {gap:.2f} ms apart"
+            gap = (first - self._last_backward_end) / 1000
+            assert gap >= DALI_AFTER_BACKWARD_MS, f"{first:.0f} us: a forward frame {gap:.2f} ms after a backward frame"
+        self._last_forward_end = last
+        address, data = _dali_value(bits[:8]), _dali_value(bits[8:])
+        twice = self._previous is not None and self._previous[0] == (address, data) and last - self._previous[1] <= 100_000
+        self._previous = None if twice else ((address, data), last)
+        self.log.append(f"{address:02x} {data:02x}")
+        answer = self._command(address, data, twice)
+        if answer is not None:
+            self._answer(answer, last)
+
+    def _answer(self, value: int, after: float) -> None:
+        delay = self.reply_ms if self.reply_ms is not None else self._rng.uniform(*DALI_REPLY_MS)
+        half = DALI_TE_US / self.rate
+        self._tx = dali_schedule(after + delay * 1000, _dali_bits(value, 8), half, self._rng, self.jitter_us)
+        if self.broken:
+            self.broken -= 1
+            del self._tx[len(self._tx) // 2]  # an edge left out: every level after it is the other way
+        self._last_backward_end = self._tx[-2][0]  # its last edge, as frames are timed from
+        self.log.append(f"answer {value:02x}")
+
+    # --- IEC 62386-102 -----------------------------------------------------
+
+    def _ours(self, address: int) -> bool:
+        if address >> 1 == 0x7F:  # broadcast
+            return True
+        if address >> 1 == 0x7E:  # broadcast to gear with no short address
+            return self.short_address is None
+        if address >> 7 == 0:
+            return self.short_address == (address >> 1) & 0x3F
+        return False  # groups: this gear is in none
+
+    def _command(self, address: int, data: int, twice: bool) -> int | None:
+        if 0xA1 <= address <= 0xBF and address & 1:
+            return self._special(address, data, twice)
+        if not self._ours(address):
+            return None
+        if not address & 1:  # direct arc power
+            if data != 0xFF:
+                self.level = 0 if data == 0 else max(self.min_level, min(self.max_level, data))
+            return None
+        if data == 0x00:
+            self.level = 0
+        elif data == 0x05:
+            self.level = self.max_level
+        elif data == 0x06:
+            self.level = self.min_level
+        elif data == 0x90:  # QUERY STATUS: bit 2, lamp on; bit 6, no short address
+            return (0x04 if self.level else 0) | (0x40 if self.short_address is None else 0)
+        elif data == 0x91:
+            return DALI_YES
+        elif data == 0xA0:
+            return self.level
+        elif data == 0xA1:
+            return self.max_level
+        elif data == 0xA2:
+            return self.min_level
+        return None
+
+    def _special(self, address: int, data: int, twice: bool) -> int | None:
+        if address == 0xA1:  # TERMINATE
+            self.initialising = False
+        elif address == 0xA3:  # DTR0
+            self.dtr0 = data
+        elif address == 0xA5:  # INITIALISE
+            if twice and (data == 0x00 or (data == 0xFF and self.short_address is None)
+                          or (data & 1 and data >> 1 == self.short_address)):
+                self.initialising, self.withdrawn = True, False
+                self.log.append("initialising")
+        elif not self.initialising:
+            return None
+        elif address == 0xA7:  # RANDOMISE
+            if twice and data == 0x00:
+                self.random_address = self._rng.randrange(1 << 24)
+        elif address == 0xA9:  # COMPARE
+            if not self.withdrawn and self.random_address <= self.search_address:
+                return DALI_YES
+        elif address == 0xAB:  # WITHDRAW
+            if self.random_address == self.search_address:
+                self.withdrawn = True
+        elif address in (0xB1, 0xB3, 0xB5):  # SEARCHADDRH, M, L
+            shift = {0xB1: 16, 0xB3: 8, 0xB5: 0}[address]
+            self.search_address = (self.search_address & ~(0xFF << shift)) | (data << shift)
+        elif address == 0xB7:  # PROGRAM SHORT ADDRESS
+            if self.random_address == self.search_address:
+                if data == 0xFF:
+                    self.short_address = None
+                elif data & 1 and data >> 1 < 64:
+                    self.short_address = data >> 1
+                    self.log.append(f"short address {self.short_address}")
+        elif address == 0xB9:  # VERIFY SHORT ADDRESS
+            if data & 1 and data >> 1 == self.short_address:
+                return DALI_YES
+        elif address == 0xBB:  # QUERY SHORT ADDRESS
+            if self.random_address == self.search_address and not self.withdrawn:
+                return 0xFF if self.short_address is None else (self.short_address << 1) | 1
+        return None
+
+
+class DaliController:
+    """A DALI application controller, from IEC 62386-101, for testing control
+    gear. `start(gen)` runs `send(...)` or a sequence of them; each tick,
+    `drive()` then `step(bus)`. `send(address, data)` sends a forward frame
+    (or, with a third byte, a 24-bit one),
+    waits for a backward frame and returns its byte, None if none started
+    within 12.4 ms, or "garbled" if what came back was not one. It checks the
+    gear: the backward frame must start 5.5 to 10.5 ms after the forward
+    frame's last edge, with a transmitter's timing (unless `check_gear` is
+    False: when several gear answer at once, the bus carries no one
+    transmitter's timing). It sends at `rate` times 1200 bit/s, each edge moved
+    by up to `jitter_us`, and leaves 13.5 ms between frames."""
+
+    def __init__(self, tick_us: float, rate: float = 1.0, jitter_us: float = 0.0, seed: int = 0,
+                 check_gear: bool = True):
+        self.tick_us, self.rate, self.jitter_us = tick_us, rate, jitter_us
+        self.check_gear = check_gear
+        self.now = 0.0
+        self._rng = __import__("random").Random(seed)
+        self._rx = DaliReceiver(transmitter=True)
+        self._tx: list = []
+        self._drive = 1
+        self._bus = 1
+        self._task = None
+        self.result = None
+        self.reply_delays: list[float] = []  # ms, forward frame end to backward frame start
+        self._quiet_since = 0.0
+
+    def drive(self) -> int:
+        return self._drive
+
+    def step(self, bus: int) -> None:
+        while self._tx and self._tx[0][0] <= self.now + 1e-6:
+            level = self._tx.pop(0)[1]
+            self._drive = 1 if level is None else level
+        self._bus = bus
+        if self._task is not None:
+            try:
+                next(self._task)
+            except StopIteration as stop:
+                self.result, self._task = stop.value, None
+        self.now += self.tick_us
+
+    def start(self, gen) -> None:
+        self.result, self._task = None, gen
+
+    @property
+    def done(self) -> bool:
+        return self._task is None
+
+    def _wait(self, us: float):
+        end = self.now + us
+        while self.now < end - 1e-6:
+            yield
+
+    def send(self, *data: int, gap_ms: float = 13.5):
+        yield from self._wait(max(0.0, self._quiet_since + gap_ms * 1000 - self.now))
+        bits = [bit for byte in data for bit in _dali_bits(byte, 8)]
+        self._tx = dali_schedule(self.now + self.tick_us, bits, DALI_TE_US / self.rate, self._rng, self.jitter_us)
+        end = self._tx[-2][0]  # the frame's last edge, which the reply is timed from
+        while self._tx:
+            yield
+        rx = DaliReceiver(transmitter=self.check_gear, level=self._bus)
+        while True:
+            yield
+            done = rx.step(self._bus, self.now)
+            if done:
+                bits, first, last = done
+                delay = (first - end) / 1000
+                self.reply_delays.append(delay)
+                slack = self.tick_us / 1000  # the bus is seen once a tick
+                assert DALI_REPLY_MS[0] - slack <= delay <= DALI_REPLY_MS[1] + slack, \
+                    f"a backward frame {delay:.2f} ms after the forward frame"
+                self._quiet_since = last
+                if bits is None or len(bits) != 8:
+                    return "garbled"
+                return _dali_value(bits)
+            if not rx.busy and self.now - end > 12_400:
+                self._quiet_since = self.now
+                return None
+
+    def run(self, *gens):
+        results = []
+        for gen in gens:
+            results.append((yield from gen))
+        return results

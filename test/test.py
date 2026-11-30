@@ -19,6 +19,7 @@ sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
 import test_i2c_target as i2c_link  # noqa: E402
 from bus_models import (  # noqa: E402
     CanNode,
+    DaliGear,
     I2cTarget,
     OneWireBus,
     OneWireDevice,
@@ -35,7 +36,7 @@ from bus_models import (  # noqa: E402
     spi_controller_steps,
     uio_drive,
 )
-from pemu import can, onewire, swd, usb, usb_dev  # noqa: E402
+from pemu import can, dali, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -690,6 +691,68 @@ async def test_usb_device(dut):
         reply = await run(usb_host.interrupt_in(7, 1))
     assert reply == ("DATA0", bytes([0, 0, 0x0B, 0, 0, 0, 0, 0]))
     assert usb_host.timeouts == 0 and function.address == 7 and function.configuration == 1
+
+
+async def attach_dali(dut, *gear: DaliGear) -> None:
+    """A DALI bus on uio[0], with a pull-up, and model control gear on it."""
+    while True:
+        await FallingEdge(dut.clk)
+        level = 1
+        for g in gear:
+            level &= g.drive()
+        bus = level & uio_level(dut, 0, 1)
+        for g in gear:
+            g.step(bus)
+        dut.uio_in.value = bus
+
+
+@cocotb.test(timeout_time=60, timeout_unit="ms")
+async def test_dali(dut):
+    # A DALI controller (dali.s, engine 0) and control gear (dali_gear.s, engine
+    # 1) on one pin with a model gear: the controller queries and sets both. At
+    # ten times DALI's speed (a tick is 130 clocks), with the model counting each
+    # clock as 200 ns.
+    chip = Chip(dut)
+    await chip.reset()
+    controller, gear_prog = firmware("dali.s"), firmware("dali_gear.s")
+    controller.clkdiv = gear_prog.clkdiv = 130
+    other = DaliGear(tick_us=0.2, short_address=4, level=0x44, reply_ms=8.0)
+    cocotb.start_soon(attach_dali(dut, other))
+    await chip.load(controller, engine=0)
+    await chip.load(gear_prog, engine=1)
+    await chip.run(0, 1)
+    gear = dali.Gear(short_address=3)
+    replies, frames = bytearray(), bytearray()
+
+    async def exchange(command: bytes) -> bytes:
+        await chip.transfer(host.write(host.REG_FIFO, command, 0))
+        for _ in range(3000):
+            for engine, sink in ((0, replies), (1, frames)):
+                status = await chip.status(engine)
+                if status.rx_level:
+                    sink += (await chip.transfer(host.read(host.REG_FIFO, status.rx_level, engine)))[1:]
+            flags = (await chip.transfer(host.read(host.REG_FLAGS, 1, 1)))[1]
+            if flags:
+                await chip.transfer(host.write(host.REG_FLAGS, [flags], 1))
+                assert not flags & 2, "the host answered too late"
+                gear.dropped()
+            while len(frames) >= 2:
+                await chip.transfer(host.write(host.REG_FIFO, gear.take(bytes(frames[:2])), 1))
+                del frames[:2]
+            if len(replies) >= 2:
+                reply = bytes(replies[:2])
+                del replies[:2]
+                return reply
+        raise AssertionError("no reply")
+
+    async def send(*data):
+        return await dali.drive_async(dali.Controller().send(*data), exchange)
+
+    assert await send(dali.short(3), dali.QUERY_CONTROL_GEAR_PRESENT) == dali.YES  # the chip's own gear
+    assert await send(dali.short(3, command=False), 0x66) is None
+    assert await send(dali.short(3), dali.QUERY_ACTUAL_LEVEL) == 0x66
+    assert gear.level == 0x66
+    assert await send(dali.BROADCAST, dali.QUERY_CONTROL_GEAR_PRESENT) is dali.GARBLED_REPLY  # both at once
 
 
 @cocotb.test(timeout_time=30, timeout_unit="ms")
