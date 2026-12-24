@@ -41,9 +41,9 @@ def column(x, base, top, width=22, r=4):
 
 # --- 1. Flow results: area and slack, two small charts with their own axes --------------------
 
-RUNS = ["v1", "v2", "v3", "v3, held\nwrites", "v3 +\nUSB", "v4"]
-AREA = [6.7, 11.1, 60.6, 59.4, 59.4, 63.8]
-SLACK = [None, None, 2.1, 5.1, 4.7, 3.5]
+RUNS = ["v1", "v2", "v3", "v3, held\nwrites", "v3 +\nUSB", "v4", "v4, new\ntools"]
+AREA = [6.7, 11.1, 60.6, 59.4, 59.4, 63.8, 63.2]
+SLACK = [None, None, 2.1, 5.1, 4.7, 3.5, 2.9]
 
 
 def panel(x0, y0, w, h, title, values, ymax, step, unit, fmt):
@@ -58,8 +58,8 @@ def panel(x0, y0, w, h, title, values, ymax, step, unit, fmt):
     for i, (run, v) in enumerate(zip(RUNS, values)):
         cx = left + slot * (i + 0.5)
         if v is None:
-            out.append(f'<text x="{cx:.1f}" y="{base - 19}" class="xs t3" text-anchor="middle">not</text>')
-            out.append(f'<text x="{cx:.1f}" y="{base - 6}" class="xs t3" text-anchor="middle">recorded</text>')
+            out.append(f'<text x="{cx:.1f}" y="{base - 19}" class="xs t3" text-anchor="middle">no</text>')
+            out.append(f'<text x="{cx:.1f}" y="{base - 6}" class="xs t3" text-anchor="middle">data</text>')
         else:
             y = base - v / ymax * h
             out.append(column(cx - 11, base, y))
@@ -71,13 +71,13 @@ def panel(x0, y0, w, h, title, values, ymax, step, unit, fmt):
 
 body = [
     '<text x="24" y="32" class="title">Each run through the Tiny Tapeout flow (IHP CMOS5L, 8x4 tiles, 20 ns clock)</text>',
-    panel(24, 64, 340, 170, "Area used", AREA, 70, 10, "%", lambda v: f"{v:.1f}%"),
+    panel(24, 64, 340, 170, "Area used", AREA, 80, 20, "%", lambda v: f"{v:.1f}%"),
     panel(396, 64, 340, 170, "Worst setup slack, slow corner", SLACK, 6, 1, " ns", lambda v: f"{v:.1f}"),
     '<text x="24" y="318" class="xs t3">The v1 and v2 runs recorded no slack figure. Every run passed precheck, with no setup or hold violations.</text>',
 ]
 (OUT / "flow-results.svg").write_text(svg(760, 334, "\n".join(body),
-    "Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%. "
-    "Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns."))
+    "Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 with new tools 63.2%. "
+    "Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 with new tools 2.9 ns."))
 
 
 # --- 2. USB receive: the watch window around each expected bit boundary ----------------------

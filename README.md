@@ -19,9 +19,9 @@ verified.
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
-  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 3.5 ns to
-  spare, and all 31 end-to-end tests on the gate-level netlist, at 63.8% utilisation. See
-  `docs/verification.md`.
+  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 2.9 ns of setup
+  slack, and all 33 end-to-end tests on the gate-level netlist, at 63.2% utilisation. See
+  `docs/verification.md`, or [open the layout in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
   tests reach every line and branch of the RTL and all but three toggles, none of which can
@@ -100,6 +100,4 @@ see <https://tinytapeout.com/guides/local-hardening/>.
 
 ## Before submitting
 
-- Make the repository public. It is private during development; the competition asks for an
-  open-source submission.
 - Check `author` in `info.yaml`, and add `discord` if you want a Tapeout role.

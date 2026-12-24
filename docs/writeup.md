@@ -38,9 +38,9 @@ tiles.
   - Three modules are proved formally.
   - The tests reach every line and every branch of the RTL.
   - A mutation check breaks the design and the firmware 287 ways, and every break is caught.
-- **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 3.5 ns to spare at the
-  slow corner, and all 31 end-to-end tests of the last run on the gate-level netlist. It uses
-  63.8% of the area.
+- **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 2.9 ns of setup slack at
+  the slow corner, and all 33 end-to-end tests on the gate-level netlist. It uses 63.2% of the
+  area. [The layout opens in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 
 Everything here can be rerun from the repository: `make test`, `make coverage`, `make formal`,
 `make mutation`. The rest of this document explains how the chip was built, and why.
@@ -404,9 +404,8 @@ the largest clock divider.
 
 `test/test.py` uses only the chip's pins. An SPI host bit-bangs the interface with a clock that
 does not line up with the chip's, loads firmware, and talks to device models on the pins. The
-same tests run on the gate-level netlist from the Tiny Tapeout flow: in the last run 31 of 31
-passed, the USB host, the USB device and the CAN node among them. (Two added since, one that
-drives every pin and one of DALI, have not been through it yet.)
+same tests run on the gate-level netlist from the Tiny Tapeout flow: in the last run 33 of 33
+passed, the USB host, the USB device, the CAN node and DALI among them.
 
 ### 6.5 Formal proofs
 
@@ -493,22 +492,27 @@ Each of these was found by the process, not by reading code:
 Every push runs the Tiny Tapeout flow: synthesis, place and route on IHP CMOS5L at 8x4 tiles
 with a 20 ns clock, precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 | v2 | v3 | v3, held writes | v3 + USB | v4 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 | 1, 64 | 4, 256 | 4, 256 | 4, 256 | 4, 256 |
-| Precheck | passed | passed | passed | passed | passed | passed |
-| Setup and hold violations | none | none | none | none | none | none |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 4.7 ns | 3.5 ns |
-| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 31/31 |
-| Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 |
-| Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% |
+| | v1 | v2 | v3 | v3, held writes | v3 + USB | v4 | v4, new tools |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 | 1, 64 | 4, 256 | 4, 256 | 4, 256 | 4, 256 | 4, 256 |
+| Precheck | passed | passed | passed | passed | passed | passed | passed |
+| Setup and hold violations | none | none | none | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 4.7 ns | 3.5 ns | 2.9 ns |
+| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 31/31 | 33/33 |
+| Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 | 45,397 |
+| Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% | 63.2% |
 
-The v4 column is three runs of the same RTL. The first (`4cf8933`) passed the 29 tests there
-were then; the second (`b4a6d31`), with CAN and the later firmware, passed 30, and its layout
-matched the first in every one of the flow's 195 final metrics; the third (`c31328b`), with
-the USB device, passed 31.
+The two v4 columns are the same RTL. The first is three runs (`4cf8933`, `b4a6d31`, `c31328b`),
+which passed the 29, 30 and 31 tests there were at the time and gave the same layout: every
+final metric of the flow matched. Before the fourth (`881536c`, with DALI and the test of every
+pin) Tiny Tapeout moved its flow to LibreLane 3.1.0, with a newer Yosys and process kit, so the
+same Verilog came out as a different layout: 6% fewer cells and 0.6 ns less setup slack. The
+worst hold slack, at the fast corner, fell from 0.10 ns to 0.003 ns. That still passes, and it
+is what remains after the flow has taken off 0.25 ns of clock uncertainty and a 5% derating, but
+another change of tools could use it up. So the margin the flow aims for when it repairs hold has
+been raised from 0.1 ns to 0.2 ns, which has not been through the flow yet.
 
-![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns.](images/flow-results.svg)
+![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 with new tools 63.2%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 with new tools 2.9 ns.](images/flow-results.svg)
 
 The first v3 run used 60.6% of the area, not the 44% that scaling v2 predicted: about 16,000
 cells were buffers, and its slew, capacitance and antenna warnings all traced to one place.
@@ -519,8 +523,8 @@ the held word, so nothing outside can tell. A formal proof shows it reads like t
 memory. The next run had no antenna violation, 2 slew warnings instead of 22, 5.1 ns of slack
 instead of 2.1, and about 4,000 fewer cells.
 
-Capacitance warnings remain (20 on v4, at most 29% over the limit) on wires that must cross the
-die; timing is computed with the real loads and passes, and the precheck accepts them. v4's
+Capacitance warnings remain (20 on the first v4 layout, at most 29% over the limit, and 8 on the
+latest) on wires that must cross the die; timing is computed with the real loads and passes, and the precheck accepts them. v4's
 CRC unit, `watch` count and settings, about 65 flip-flops an engine, took 7% more area and cut
 the slack from 4.7 ns to 3.5 ns, since whether an instruction completes now depends on them.
 About a third of the area is still free.

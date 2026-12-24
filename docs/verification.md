@@ -437,17 +437,17 @@ could cut off an ACK.
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) |
-| --- | --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
-| Precheck | passed | passed | passed | passed | passed |
-| Setup, hold violations | none | none | none | none | none |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns |
-| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min |
+| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) | v4, new tools (`881536c`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
+| Precheck | passed | passed | passed | passed | passed | passed |
+| Setup, hold violations | none | none | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns | 2.9 ns |
+| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none | 10, 8, none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed | 33 of 33 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) | 45,397 (5,691 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% | 63.2% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min | 114 min, 49 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
@@ -490,15 +490,15 @@ step. The build took 144 minutes instead of 105. Everything else held: precheck 
 setup or hold violations (4.7 ns of setup slack at the slow corner), 3 slew warnings, no
 antenna violations, 41,982 cells at 59.4%, and all 29 end-to-end tests passed on the
 gate-level netlist, the USB host among them (10 minutes of the gate-level run). The setting
-has been taken out again, so the configuration is the Tiny Tapeout default.
+was taken out again after that run.
 
 Instruction set v4 (`4cf8933`) passed as well: precheck, no setup or hold violations, and all 29
 end-to-end tests on the gate-level netlist. The next run (`b4a6d31`), with the same RTL and the
 CAN, 1-Wire CRC and unplugged-USB tests added, passed all 30 on the gate-level netlist, and its
 layout matched in all 195 of the flow's final metrics. The USB test took 15 minutes of the
 46-minute gate-level run, and CAN 8. The run after (`c31328b`), still the same RTL, added the
-USB device and passed all 31; that test took 17 minutes of the hour the gate-level run took.
-v4 against v3 with the USB host (`c52ac3b`):
+USB device and passed all 31; that test took 17 minutes of the hour the gate-level run took. Its
+layout is the same too. v4 against v3 with the USB host (`c52ac3b`), both on the older tools:
 
 - 48,531 cells instead of 41,982 (16% more), but only 7% more area (770,563 um2 of cells
   instead of 717,579), so utilisation went from 59.4% to 63.8%. Most of the new cells are
@@ -520,8 +520,33 @@ v4 against v3 with the USB host (`c52ac3b`):
 The CI test job ran the formal proofs for the first time with this push, with Ubuntu's Yosys,
 and all three passed.
 
-GitHub marks these runs as failed. That is the `viewer` job only: it publishes a render of
-the layout to GitHub Pages, which is off while the repository is private.
+The run on `881536c` added DALI and the test of every pin and passed all 33 on the gate-level
+netlist; DALI took 16 minutes of the 55. The RTL had not changed since `4cf8933`, but the layout
+did, because the tools had. The workflow follows Tiny Tapeout's `ttihp27a` tag, and between the
+two runs that went from LibreLane 3.1.0.dev4 to 3.1.0 (the last step the day before this run),
+from Yosys 0.69 to 0.72, and to a newer IHP process kit (`e73adb40` instead of `89d42ee6`).
+Against the earlier v4 layout:
+
+- 45,397 cells instead of 48,531, with the same 5,691 flip-flops, and 763,919 um2 of cells
+  instead of 770,563: 63.2% utilisation.
+- Setup slack at the slow corner went from 3.5 ns to 2.9 ns.
+- Hold slack at the fast corner went from 0.103 ns to 0.003 ns. There is no violation, and the
+  figure already has 0.25 ns of clock uncertainty and a 5% derating taken off, but almost
+  nothing is left beyond them. The clock tree is more skewed than before (0.59 ns against
+  0.42 ns at that corner).
+- 10 slew warnings instead of 9, 8 capacitance warnings instead of 20, and 21 fanout warnings
+  instead of 416.
+
+Because of the hold figure, `PL_RESIZER_HOLD_SLACK_MARGIN` in `src/config.json` has been raised
+from the Tiny Tapeout default of 0.1 ns to 0.2 ns; it is the only setting there that differs from
+the default. The flow repairs hold once, right after building the clock tree and before routing,
+and stops when its estimate reaches that margin. In this run it stopped at 0.100 ns, after
+inserting 6,478 delay cells (16% more cell area), and by the end of routing nearly all of that
+was gone. The new setting has not been through the flow yet.
+
+That run is also the first with every job green. The `viewer` job, which publishes the layout to
+GitHub Pages, had failed on all the runs before it because Pages was off while the repository
+was private. The layout is now at <https://hem810.github.io/protocol-emulator-asic/>.
 
 Locally:
 
