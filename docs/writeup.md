@@ -21,7 +21,7 @@ tiles.
   modes, I2C, JTAG, SWD, WS2812, 1-Wire, PS/2, CAN, DALI, and both of the competition's stretch
   goals: low-speed USB, as host and as device, and 10 Mbit/s Ethernet. Several run at once.
 - **Ethernet was the one that needed hardware.** Its bits last four clocks, so the chip gained a
-  small line decoder, a wider host link and CRC-32, an estimated 1% of the area (section 3).
+  small line decoder, a wider host link and CRC-32, for 3 points of the area (section 3).
 - **Engines work together.** Each reads the pins as the others drive them, so two can share one
   protocol (the CAN node, the USB device) or test each other over the chip's own pins.
 - **It is verified in layers, each against something written independently of it:** bus models
@@ -30,9 +30,9 @@ tiles.
   line and branch, and tests and proofs together catch all 341 faults put in on purpose.
   sigrok, an open-source logic analyser whose decoders were written by other people, reads the
   right data off the chip's pins for the eleven protocols it has a decoder for.
-- **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 2.7 ns of setup slack at
-  the slow corner, and all 33 end-to-end tests on the gate-level netlist, in 67.9% of the area.
-  That was the version before Ethernet; the run with it is still to come.
+- **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 2.5 ns of setup slack at
+  the slow corner, and all 38 end-to-end tests on the gate-level netlist, Ethernet's among them,
+  in 70.9% of the area.
   [The layout opens in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 
 Everything here can be rerun from the repository: `make test`, `make coverage`, `make formal`,
@@ -137,7 +137,7 @@ feature is used by at least one program.
 | v2, frozen | SPI modes 1-3, JTAG, WS2812, 1-Wire, PS/2, SWD | nothing stopped a protocol; program memory ran out first (PS/2 takes 63 of 64) | v3: four engines and 256 instructions, the instructions unchanged |
 | v3 | low-speed USB host | clock recovery took most of its 145 instructions, and it could not check a CRC before the handshake was due | v4: `watch`, `in timeout`, a CRC unit with `jmp crcok` |
 | v4, frozen | CAN node, USB device, DALI | nothing stopped them; CAN and the USB device need two engines, having more state than four registers hold | nothing |
-| v4, frozen | 10 Mbit/s Ethernet | a bit of four clocks is too short for a program to follow another station's clock, SPI is too slow to stream a frame, and its CRC has 32 bits | no instruction; around the engines, a line decoder, a wider host link and CRC-32 |
+| v4, frozen | 10 Mbit/s Ethernet | a bit of four clocks is too short for a program to follow another station's clock, SPI is too slow to stream a frame, and its CRC has 32 bits | no instruction; a line decoder and a wider host link around the engines, and CRC-32 in their CRC unit |
 
 Each round paid for itself. From v0 to v1 the I2C controller went from 10 instructions a bit to
 4. From v1 to v2 the SPI target's top speed went from 2.3 to 4.2 MHz. From v3 to v4 the USB
@@ -174,7 +174,7 @@ against an instruction set that was not changed for them.
 | CAN node, on v4 | `can_tx.s` and `can_rx.s`, on two engines | 64 and 126 | none |
 | Low-speed USB device, on v4 | `usb_dev_rx.s` and `usb_dev.s`, on two engines | 64 and 185 | none |
 | DALI controller and control gear, on v4 | `dali.s` and `dali_gear.s` | 80 and 77 | none |
-| 10 Mbit/s Ethernet station, on v4 | `eth_tx.s` and `eth_rx.s`, on two engines | 56 and 34 | none, but three additions around the engines |
+| 10 Mbit/s Ethernet station, on v4 | `eth_tx.s` and `eth_rx.s`, on two engines | 56 and 34 | none, but three additions to the hardware |
 
 Most of the work is done by general features: side-set for clocks, open-drain pins, `jmp osr` to
 read control bits from the host, and waits that give up. Some protocols needed a trick:
@@ -254,10 +254,9 @@ touched.
 ### 10 Mbit/s Ethernet, and where programs stop
 
 This is the competition's other stretch goal, and it is past what a program here can do alone. At
-40 MHz a bit of 10BASE-T lasts four clocks and a frame up to 48,576. An earlier version of this
-document concluded that it did not fit, because a frame of 1,518 bytes would have to wait on a
-chip with four-byte FIFOs. It does not have to wait: the host can stream it. Three things were
-missing for that, and each went in as something any program can use, not as an Ethernet block:
+40 MHz a bit of 10BASE-T lasts four clocks, and a frame of 1,518 bytes is far too big for four-byte
+FIFOs, so the host has to stream it. Three things were missing for that, and each went in as
+something any program can use, not as an Ethernet block:
 
 - **A line decoder.** To send, a program toggles a pin every two clocks. To receive, it would have
   to follow another station's clock as well. The decoder samples the line on both clock edges, eight
@@ -270,7 +269,8 @@ missing for that, and each went in as something any program can use, not as an E
 The programs do the rest. `eth_tx.s` waits for 9.7 us of quiet, sends the frame and its end mark,
 watches for another station while it sends, jams if there is one, and keeps the link alive with a
 pulse every 15 ms. `eth_rx.s` finds the start of a frame, passes on its bytes and checks its CRC.
-The host backs off after a collision.
+The host adds the preamble and the CRC to a frame it sends, since the CRC unit only sees bits
+shifted in, and backs off after a collision.
 
 Frames of 64 to 1,518 bytes go both ways, with only the standard's 9.6 us between them. The
 standard has a receiver take edges up to 13.5 ns out of place ([UNH-IOL's test
@@ -279,7 +279,8 @@ test 14.2.2). With each edge moved at random by up to that much, and the clocks 
 apart, all of 300 frames arrived. If every edge is off by the full amount, early or late at
 random, it holds to 12 ns.
 
-All of it adds 93 flip-flops to 5,691, and about 160 gates to 13,100 (generic gates, from Yosys).
+All of it adds 93 flip-flops to 5,691, and takes the layout from 67.9% of the area to 70.9%. A count
+of generic gates had suggested one point, not three.
 
 ## 4. The protocols
 
@@ -300,7 +301,7 @@ All of it adds 93 flip-flops to 5,691, and about 160 gates to 13,100 (generic ga
 | CAN 2.0 | node (two engines) | 1 Mbit/s and 125 kbit/s; sends all four kinds of frame, receives standard data frames; arbitration, a clock 1% off, bad CRCs, stuff errors | CAN nodes that arbitrate and signal errors, and each other |
 
 Every program runs on the chip model, on the RTL in lockstep with the model, and end to end
-through the chip's pins; on the gate-level netlist too, except for Ethernet, whose run is to come.
+through the chip's pins, on the gate-level netlist too.
 
 ## 5. What four engines make possible
 
@@ -372,7 +373,7 @@ every stall, and every way a `wait` or `watch` can end, at least 50 times each.
 
 `test/test.py` uses only the chip's pins. An SPI host, with a clock that does not line up with
 the chip's, loads firmware and talks to device models on the pins. The same tests run on the
-gate-level netlist from the Tiny Tapeout flow: in the last run, before Ethernet, 33 of 33 passed.
+gate-level netlist from the Tiny Tapeout flow: in the last run 38 of 38 passed.
 
 ### 6.5 Formal proofs
 
@@ -445,17 +446,17 @@ Each of these was found by the process, not by reading code:
 
 Every push runs the Tiny Tapeout flow: synthesis, place and route at 8x4 tiles with a 20 ns
 clock, precheck, and the end-to-end tests on the gate-level netlist. Every version below passed
-all of it, with no setup or hold violation. The version with Ethernet has not been through it yet.
+all of it, with no setup or hold violation.
 
-| | v1 | v2 | v3 | v3, held writes | v3 + USB | v4 | v4, now |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 | 1, 64 | 4, 256 | 4, 256 | 4, 256 | 4, 256 | 4, 256 |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 4.7 ns | 3.5 ns | 2.7 ns |
-| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 31/31 | 33/33 |
-| Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 | 48,897 |
-| Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% | 67.9% |
+| | v1 | v2 | v3 | v3, held writes | v3 + USB | v4 | v4, hold margin | v4 + Ethernet |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 | 1, 64 | 4, 256 | 4, 256 | 4, 256 | 4, 256 | 4, 256 | 4, 256 |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 4.7 ns | 3.5 ns | 2.7 ns | 2.5 ns |
+| Gate-level end-to-end tests | 12/12 | 16/16 | 28/28 | 28/28 | 29/29 | 31/31 | 33/33 | 38/38 |
+| Standard cells | | 9,898 | 46,061 | 41,973 | 41,982 | 48,531 | 48,897 | 52,583 |
+| Utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 59.4% | 63.8% | 67.9% | 70.9% |
 
-![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 now 67.9%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 now 2.7 ns.](images/flow-results.svg)
+![Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 with the hold margin 67.9%, v4 with Ethernet 70.9%. Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 with the hold margin 2.7 ns, v4 with Ethernet 2.5 ns.](images/flow-results.svg)
 
 **Held writes.** The first v3 run used 60.6% of the area, not the 44% that scaling v2 predicted.
 About 16,000 cells were buffers, and its warnings traced to one place: each bit of an
@@ -464,15 +465,21 @@ instruction being written drove all 256 words of program memory, across the die.
 clock returns the held word, so nothing outside can tell; a formal proof shows it. The next run
 had 5.1 ns of slack instead of 2.1, 2 slew warnings instead of 22, and about 4,000 fewer cells.
 
-**The hold margin.** The two v4 columns are the same RTL. In between, Tiny Tapeout moved its flow
+**The hold margin.** The first two v4 columns are the same RTL. In between, Tiny Tapeout moved its flow
 to newer tools, and the same Verilog came out as a different layout, whose worst hold slack had
 fallen from 0.10 ns to 0.003 ns. That is a pass, but another change of tools could use it up,
 and a hold violation cannot be cured with a slower clock. So the margin the flow aims for was
 raised from 0.1 ns to 0.2 ns. That gave 0.157 ns of hold slack, for 4.7 points more of the area
 and 0.25 ns of setup slack.
 
-Nine capacitance warnings remain, on wires that must cross the die; timing is computed with the
-real loads and passes, and the precheck accepts them. About a third of the area is still free.
+**Ethernet.** Its decoder samples the line on both edges of the clock, which no run had tried. In
+the finished netlist the two flip-flops share one input buffer and sit equally deep in the clock
+tree, but for one inverter. In simulation, moving the falling-edge sample by 1.25 ns, twice the
+clock's skew, lost one frame of 1,800; a clock that is high for a third of its period lost two of
+1,200.
+
+Warnings remain, 13 for capacitance and 31 for slew. Timing is computed with the real loads and
+passes, and the precheck accepts them. 29% of the area is still free.
 
 ## 8. Using it
 

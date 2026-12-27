@@ -21,7 +21,7 @@ written, so the gaps show, and then fixes what was found:
   A low-speed USB device was then written against v4 frozen too, on two engines, with no change
   (see "v4, frozen: a USB device"), and then DALI, a line code no earlier program used (see
   "v4, frozen: DALI"). 10 Mbit/s Ethernet came last. It needed no instruction either, but it did
-  need hardware around the engines (see "v4, frozen: Ethernet").
+  need hardware (see "v4, frozen: Ethernet").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -871,8 +871,8 @@ fit in the eight, but not beside the USB device.
 stored on the chip, the host link is slower than the line, a program cannot follow another
 station's clock at two and a half clocks a half bit, and the CRC has 32 bits. The first is not a
 reason: if the link is fast enough, the host can stream the frame, and the chip stores four bytes
-of it. The other three each became an addition around the engines, and v4's instructions stayed
-as they were.
+of it. The other three each became an addition to the hardware, two around the engines and one in
+their CRC unit, and v4's instructions stayed as they were.
 
 | Program | Instructions | Does |
 | --- | --- | --- |
@@ -915,7 +915,7 @@ loop, and v2's escape, made for an SPI target's CS, ends the frame.
 are not settings, which would have been 32 more flip-flops an engine. The comparison with the check
 value is made when the CRC changes and kept in a flip-flop, so its 32 bits stay off the fetch path.
 
-*What it costs.* 93 flip-flops: 72 in the four CRC units, 15 in the decoder, 3 to sample its line and
+*What it costs.* Three points of the area (67.9% to 70.9%), and 93 flip-flops: 72 in the four CRC units, 15 in the decoder, 3 to sample its line and
 3 in the link and its settings. Seven pins while the link is wide, and a clock that rules out USB.
 
 *Limits.* Half duplex. The decoder is for four clocks a bit and nothing else: a setting for the
@@ -925,13 +925,13 @@ bits after its last middle edge, and the transmitter's wait counts from there.
 
 ## Still open
 
-- About a third of the 8x4 area is left. Latches instead of flip-flops for program memory would
+- About 29% of the 8x4 area is left. Latches instead of flip-flops for program memory would
   roughly halve the storage, if more room is needed.
-- 20 capacitance warnings are left, on long wires that carry the program-write registers and
-  the bus write data across the die (`docs/verification.md`). The flow's post-routing repair
-  step, off in the Tiny Tapeout configuration, was tried and did not clear them: they only
-  show after detailed routing, so it was taken out again. They stay as warnings, about 29%
-  over the limit at worst.
+- 13 capacitance and 31 slew warnings are left. In an earlier run with 20 for capacitance, those
+  were on long wires that carry the program-write registers and the bus write data across the die,
+  about 29% over the limit at worst (`docs/verification.md`). The flow's post-routing repair step,
+  off in the Tiny Tapeout configuration, was tried and did not clear them: they only show after
+  detailed routing, so it was taken out again. They stay as warnings.
 - Engine to engine: FIFO chaining and waiting on another engine. The USB device did with
   pins what FIFO chaining would do (above); nothing has needed more.
 - No call and return, and no XOR beyond the CRC unit. The `misc` sub-opcodes 6-15 are free.

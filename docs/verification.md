@@ -148,10 +148,10 @@ being right, the tests check:
 
   The limits come from the [UNH-IOL 10BASE-T test
   suite](https://www.iol.unh.edu/sites/default/files/testsuites/ethernet/CL14_MAU/MAU_Test_Suite_v5.2.pdf)
-  (received edges 13.5 ns out, link pulses every 16 ms give or take 8) and the [CS8900A's
-  datasheet](https://www.manualsdir.com/manuals/466525/cirrus-logic-cs8900a.html?page=118) (the
-  same 13.5 ns, link pulses of 60 to 200 ns, 250 ns of end mark). The gap of 9.6 us, the jam of 32
-  bits and the clock tolerance of 100 ppm are quoted from memory of the standard.
+  (received edges 13.5 ns out, link pulses every 16 ms give or take 8, frames 9.6 us apart) and the
+  [CS8900A's datasheet](https://www.manualsdir.com/manuals/466525/cirrus-logic-cs8900a.html?page=118) (the
+  same 13.5 ns, link pulses of 60 to 200 ns, 250 ns of end mark). The clock tolerance of 100 ppm is
+  the one the competition's FAQ gives. The jam of 32 bits is quoted from memory of the standard.
 
   Measured beyond the tests, on random frames of 64 to 1,518 bytes at random phases and clock
   errors up to 200 ppm: with each edge moved at random by up to 5, 10, 12 or 13.5 ns, 300 of 300
@@ -529,17 +529,17 @@ could cut off an ACK.
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) | v4, new tools (`881536c`) | v4, hold margin 0.2 ns (`8df7ac1`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
-| Precheck | passed | passed | passed | passed | passed | passed | passed |
-| Setup, hold violations | none | none | none | none | none | none | none |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns | 2.9 ns | 2.7 ns |
-| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none | 10, 8, none | 11, 9, none |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed | 33 of 33 passed | 33 of 33 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) | 45,397 (5,691 flip-flops) | 48,897 (5,691 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% | 63.2% | 67.9% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min | 114 min, 49 min | 153 min, 60 min |
+| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) | v4, new tools (`881536c`) | v4, hold margin 0.2 ns (`8df7ac1`) | v4 and Ethernet (`c2b158d`) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
+| Precheck | passed | passed | passed | passed | passed | passed | passed | passed |
+| Setup, hold violations | none | none | none | none | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns | 2.9 ns | 2.7 ns | 2.5 ns |
+| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none | 10, 8, none | 11, 9, none | 31, 13, none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed | 33 of 33 passed | 33 of 33 passed | 38 of 38 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) | 45,397 (5,691 flip-flops) | 48,897 (5,691 flip-flops) | 52,583 (5,784 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% | 63.2% | 67.9% | 70.9% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min | 114 min, 49 min | 153 min, 60 min | 128 min, 51 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
@@ -649,6 +649,29 @@ kit, the same synthesis result, and no other difference in the resolved configur
   run took 105 minutes instead of 55: every test, short or long, ran at about half the speed,
   which points to a slower CI machine rather than to the netlist.
 
+The run on `c2b158d` was the first with Ethernet's additions:
+
+- 52,583 cells instead of 48,897, and 856,433 um2 instead of 820,365: 70.9% utilisation instead of
+  67.9%. `make synth` had suggested one point rather than three. Of the 36,000 um2, logic is 15,600,
+  timing repair 10,800, other buffers 6,100 and flip-flops 4,600.
+- Setup slack at the slow corner went from 2.7 ns to 2.5 ns, and hold slack at the fast corner from
+  0.157 ns to 0.203 ns.
+- 31 slew, 13 capacitance and 25 fanout warnings, against 11, 9 and 27. No antenna violations.
+- Precheck passed, and all 38 end-to-end tests passed on the gate-level netlist, in 63 minutes. The
+  two Ethernet tests took 6 of them.
+- The flip-flop on the falling edge brought in the first paths of half a clock. They are not the
+  limit: at the fast corner, where they set the worst figures, 6.2 ns is left from the pin and 9.6 ns
+  between flip-flops.
+- How far apart the two samples of `ui[3]` really are decides how well the decoder works, and
+  neither the timing report nor the gate-level run (which has no delays) shows it. In the netlist the
+  two flip-flops share one input buffer, and each is five buffers deep in the clock tree, with one
+  inverter more for the falling edge. That leaves the skew of the tree, at most 0.6 ns, and
+  whatever the board's clock is off from an even duty cycle. On the chip model, with random jitter
+  up to 13.5 ns and the falling-edge sample moved by 0, 0.6 or 1.25 ns either way (1.25 ns is a duty
+  cycle of 45% or 55%), 4,499 of 4,500 frames arrived; the one lost was at 1.25 ns. Moved by 4.17
+  ns, a duty cycle of a third or two thirds, 1,198 of 1,200 did. The demo board's own software makes
+  40 MHz by halving an 80 MHz clock, which gives an even one.
+
 The run on `881536c` was also the first with every job green. The `viewer` job, which publishes
 the layout to GitHub Pages, had failed on all the runs before it because Pages was off while the
 repository was private. The latest layout is at <https://hem810.github.io/protocol-emulator-asic/>.
@@ -670,9 +693,6 @@ Locally:
 
 ## Not covered yet
 
-- The version with Ethernet has not been through the Tiny Tapeout flow: its layout, its timing and
-  the gate-level run of its tests are open. Two things in it are new to the flow: a flip-flop on the
-  falling edge of the clock, and an input (`ui[3]`) that is sampled on both edges.
 - Ethernet has only met models: no line driver, receiver, transformer or cable, and no real station.
   The jitter is random; real jitter depends on the data.
 - No FPGA run. Formal properties cover the FIFOs, the program memory and the SPI interface,

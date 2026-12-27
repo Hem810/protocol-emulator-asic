@@ -41,9 +41,9 @@ def column(x, base, top, width=22, r=4):
 
 # --- 1. Flow results: area and slack, two small charts with their own axes --------------------
 
-RUNS = ["v1", "v2", "v3", "v3, held\nwrites", "v3 +\nUSB", "v4", "v4, now"]
-AREA = [6.7, 11.1, 60.6, 59.4, 59.4, 63.8, 67.9]
-SLACK = [None, None, 2.1, 5.1, 4.7, 3.5, 2.7]
+RUNS = ["v1", "v2", "v3", "v3, held\nwrites", "v3 +\nUSB", "v4", "v4, hold\nmargin", "v4 +\nEth."]
+AREA = [6.7, 11.1, 60.6, 59.4, 59.4, 63.8, 67.9, 70.9]
+SLACK = [None, None, 2.1, 5.1, 4.7, 3.5, 2.7, 2.5]
 
 
 def panel(x0, y0, w, h, title, values, ymax, step, unit, fmt):
@@ -76,8 +76,8 @@ body = [
     '<text x="24" y="318" class="xs t3">The v1 and v2 runs recorded no slack figure. Every run passed precheck, with no setup or hold violations.</text>',
 ]
 (OUT / "flow-results.svg").write_text(svg(760, 334, "\n".join(body),
-    "Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 now 67.9%. "
-    "Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 now 2.7 ns."))
+    "Two column charts. Area used: v1 6.7%, v2 11.1%, v3 60.6%, v3 with held writes 59.4%, v3 with USB 59.4%, v4 63.8%, v4 with the hold margin 67.9%, v4 with Ethernet 70.9%. "
+    "Worst setup slack: v3 2.1 ns, held writes 5.1 ns, v3 with USB 4.7 ns, v4 3.5 ns, v4 with the hold margin 2.7 ns, v4 with Ethernet 2.5 ns."))
 
 
 # --- 2. USB receive: the watch window around each expected bit boundary ----------------------

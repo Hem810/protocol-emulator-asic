@@ -1,5 +1,9 @@
 # Protocol Emulator ASIC
 
+[![gds](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/gds.yaml/badge.svg?branch=main)](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/gds.yaml)
+[![test](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/test.yaml/badge.svg?branch=main)](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/test.yaml)
+[![docs](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/docs.yaml/badge.svg?branch=main)](https://github.com/Hem810/protocol-emulator-asic/actions/workflows/docs.yaml)
+
 Entry for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/):
 a reprogrammable chip for bit-level protocols (UART, SPI, I2C, ...), targeting IHP CMOS5L on
 Tiny Tapeout at 8x4 tiles. Built on the
@@ -19,10 +23,10 @@ verified.
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
-  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 2.7 ns of setup
-  slack, and all 33 end-to-end tests on the gate-level netlist, at 67.9% utilisation. The
-  additions for Ethernet (a Manchester decoder, a four-bit host link and CRC-32) came after that
-  run and have not been through the flow yet. See
+  and a timed wait for a change) and the additions for Ethernet (a Manchester decoder, a four-bit
+  host link and CRC-32), passed it too: precheck, timing at 50 MHz with 2.5 ns of setup slack, and
+  all 38 end-to-end tests on the gate-level netlist, at 70.9% utilisation
+  ([the run](https://github.com/Hem810/protocol-emulator-asic/actions/runs/52103506649)). See
   `docs/verification.md`, or [open the layout in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
@@ -56,7 +60,8 @@ verified.
   frozen and needed no change to it, and neither did running them four at a time. The USB host
   was the first to ask for more: v4 is what it asked for, and it runs every earlier program
   unchanged. CAN, the USB device and DALI were then written against v4 frozen, and needed no
-  change either. Ethernet needed no new instruction, but three additions around the engines.
+  change either. Ethernet needed no new instruction, but three additions to the hardware: a line
+  decoder, a wider host link and CRC-32.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
 
@@ -105,7 +110,3 @@ Build a variant by replacing the program's `.define`s, for example the SPI contr
 
 Push to GitHub and the `gds` workflow runs the Tiny Tapeout flow and precheck. To run it locally,
 see <https://tinytapeout.com/guides/local-hardening/>.
-
-## Before submitting
-
-- Check `author` in `info.yaml`, and add `discord` if you want a Tapeout role.

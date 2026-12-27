@@ -185,9 +185,12 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
 - 10 Mbit/s Ethernet, 10BASE-T (`eth_tx.s` and `eth_rx.s` on two engines): a differential line
   driver with its input on `uo[0]` and its enable on `uo[1]`, a differential receiver with its
   output on `ui[3]`, and a 10BASE-T transformer between them and the cable. This has only been
-  simulated: no such circuit has been built. Run the chip at 40 MHz, turn on `DECODE` and the wide
-  link, and stream each frame (`sw/pemu/eth.py` builds them): the host must move a byte every
-  800 ns while a frame lasts, and have its read open before one arrives. Half duplex.
+  simulated: no such circuit has been built. Run the chip at 40 MHz, within
+  100 ppm. The decoder samples on both edges of the clock, so an even duty cycle is best, which the
+  demo board gives at 40 MHz; anything from a third to two thirds works in simulation. Turn on
+  `DECODE` and the wide link, and stream each frame (`sw/pemu/eth.py` builds them): the host must
+  move a byte every 800 ns while a frame lasts, and have its read open before one arrives. Half
+  duplex.
 
 Programs keep to the pins named in their source; a define moves them (for example
 `-D TX=uo5`), so several programs can share the Pmods.
