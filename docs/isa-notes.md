@@ -20,7 +20,8 @@ written, so the gaps show, and then fixes what was found:
   the USB host and 1-Wire controller made more robust (see "Robustness, after the review of v4").
   A low-speed USB device was then written against v4 frozen too, on two engines, with no change
   (see "v4, frozen: a USB device"), and then DALI, a line code no earlier program used (see
-  "v4, frozen: DALI").
+  "v4, frozen: DALI"). 10 Mbit/s Ethernet came last. It needed no instruction either, but it did
+  need hardware around the engines (see "v4, frozen: Ethernet").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -864,9 +865,67 @@ one controller; DALI-2's priorities for several controllers are not done. The ge
 answer within about 9 ms of each frame. Both take three blocks; together with anything else they
 fit in the eight, but not beside the USB device.
 
+## v4, frozen: Ethernet
+
+10BASE-T was first judged not to fit, for four reasons: a frame of 1,518 bytes would have to be
+stored on the chip, the host link is slower than the line, a program cannot follow another
+station's clock at two and a half clocks a half bit, and the CRC has 32 bits. The first is not a
+reason: if the link is fast enough, the host can stream the frame, and the chip stores four bytes
+of it. The other three each became an addition around the engines, and v4's instructions stayed
+as they were.
+
+| Program | Instructions | Does |
+| --- | --- | --- |
+| `eth_tx.s` | 56 (two blocks) | link pulses; waits for 9.7 us of quiet; sends the frame and the end mark; on a collision jams for 32 bits, tells the host and drops the rest |
+| `eth_rx.s` | 34 (two blocks) | finds the two 1s that end the preamble, passes on each byte, and flags the frame good or bad by its FCS |
+
+*The clock.* At 40 MHz a bit is exactly four clocks. A byte is 32, and the transmitter's loop fits
+in them with the collision check, the check for the last byte and the `pull`. A byte is unrolled,
+two instructions a bit: `out` the inverted bit, then `pin toggle`.
+
+*The wide link* (`LINK`, register 22). SPI at clk/8 needs 64 clocks a byte, twice what there is.
+Four data bits per SCK take 16. A `STATUS` read before each byte would cost more than the byte, so
+`uo[3]` says whether the byte about to be read is real, or whether there is room for the next one.
+In a trial on the emulator the old link ran dry after 7 bytes, and would have needed a FIFO of 37.
+
+*The decoder* (`DECODE`, register 23; `src/pemu_manchester.v`). An edge in the middle of each bit
+carries the bit; between two equal bits there is another that must be ignored, half a bit earlier.
+So everything rests on knowing when the last middle was. Sampling on both clock edges gives eight
+samples a bit. How the clock is corrected at each middle edge decides how much jitter it takes.
+These are frames of 200 bytes received, of 48, in a model of the decoder alone, with each edge
+moved at random by up to the figure given and a clock 200 ppm off either way:
+
+| Correction | 6 ns | 8 ns | 10 ns | 12 ns | 13.5 ns |
+| --- | --- | --- | --- | --- | --- |
+| start afresh at each edge | 48 | 12 | 0 | 0 | 0 |
+| half of the error | 48 | 46 | 24 | 3 | 0 |
+| a quarter | 48 | 48 | 48 | 48 | 46 |
+| an eighth, and the threshold half a sample later | 48 | 48 | 48 | 48 | 48 |
+
+The first was how the decoder began, and the station model's jitter showed that it was not enough.
+The last is what it does now, keeping time in eighths of a sample. The same model showed that two
+bits can be found two clocks apart, whose strobes ran together into one; a strobe that comes too
+soon now waits a clock.
+
+Programs see the decoder as three pins in place of `ui[0..2]`: the bit, a strobe and the carrier.
+So `wait high, STROBE escape low` with the carrier as the escape pin is the whole of the receive
+loop, and v2's escape, made for an SPI target's CS, ends the frame.
+
+*CRC-32* (`PINCFG` bit 5). The CRC register is 32 bits wide now, but its polynomial and check value
+are not settings, which would have been 32 more flip-flops an engine. The comparison with the check
+value is made when the CRC changes and kept in a flip-flop, so its 32 bits stay off the fetch path.
+
+*What it costs.* 93 flip-flops: 72 in the four CRC units, 15 in the decoder, 3 to sample its line and
+3 in the link and its settings. Seven pins while the link is wide, and a clock that rules out USB.
+
+*Limits.* Half duplex. The decoder is for four clocks a bit and nothing else: a setting for the
+length of a bit was tried and taken out, since nothing used it. With every edge off by
+the full 13.5 ns the receiver loses frames; it holds to 12 ns. The end of a carrier is seen 1.5
+bits after its last middle edge, and the transmitter's wait counts from there.
+
 ## Still open
 
-- About 36% of the 8x4 area is left. Latches instead of flip-flops for program memory would
+- About a third of the 8x4 area is left. Latches instead of flip-flops for program memory would
   roughly halve the storage, if more room is needed.
 - 20 capacitance warnings are left, on long wires that carry the program-write registers and
   the bus write data across the die (`docs/verification.md`). The flow's post-routing repair

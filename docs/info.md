@@ -17,15 +17,20 @@ built for pin work:
 - raise one of four flags to tell the host that something happened
 - wait a set number of ticks for a pin to change, and shift in whether it did: clock
   recovery for self-clocked lines such as USB
-- run a CRC of up to 16 bits, with any polynomial, over the bits shifted in, and branch on
-  whether it checks out
+- run a CRC of up to 16 bits with any polynomial, or CRC-32, over the bits shifted in, and
+  branch on whether it checks out
 
 Every instruction takes a known number of ticks, and a tick is a programmable number of clocks
 (1 to 65536) for each engine, so the timing of a program is exact. Engines started together
 count their ticks from the same clock.
 
 The host loads the programs over SPI and exchanges bytes with each engine through its own two
-4-byte FIFOs: one from the host to the program, one back.
+4-byte FIFOs: one from the host to the program, one back. For protocols faster than SPI can
+feed, the host can switch the link to four bits per clock.
+
+A bit of 10 Mbit/s Ethernet lasts four clocks, too few for a program to follow another station's
+clock. For that the chip has a Manchester decoder on `ui[3]`; while it is on, programs read the
+bits it finds in place of `ui[0..2]`.
 
 The engines share the pins. An output is high if any engine drives it high, and an open-drain
 pin is low if any engine pulls it low. Every engine reads the pins as the chip drives them, so
@@ -35,20 +40,25 @@ target on another share SCL and SDA, with only pull-ups outside.
 The repository has the assembler, a tick-accurate emulator, a model of the whole chip and
 tested firmware (`sw/`): a UART transmitter and receiver, an SPI controller and target in all
 four modes, an I2C controller and target, a JTAG controller, a WS2812 LED driver, a 1-Wire
-controller, a PS/2 host, an SWD debug probe, a low-speed USB host and a CAN node (a
-transmitter and a receiver on two engines). The RTL is checked against the chip model clock
+controller, a PS/2 host, an SWD debug probe, a low-speed USB host and device, a CAN node, a DALI
+controller and control gear, and a 10 Mbit/s Ethernet station (a transmitter and a receiver on
+two engines). The RTL is checked against the chip model clock
 by clock (`docs/verification.md`).
 
 ### Pins
 
 | Pin | Use |
 | --- | --- |
-| `ui[0..4]` | Program inputs 0-4 |
+| `ui[0..2]` | Program inputs 0-2; on the wide link, bits 0-2 of the host's data |
+| `ui[3]` | Program input 3, and the Manchester decoder's line |
+| `ui[4]` | Program input 4 |
 | `ui[5]` | Host SPI CS, active low (also program input 5) |
 | `ui[6]` | Host SPI SCK (also program input 6) |
-| `ui[7]` | Host SPI MOSI (also program input 7) |
-| `uo[0..6]` | Program outputs 0-6 |
-| `uo[7]` | Host SPI MISO |
+| `ui[7]` | Host SPI MOSI (also program input 7); on the wide link, bit 3 of the host's data |
+| `uo[0..2]` | Program outputs 0-2 |
+| `uo[3]` | Program output 3; on the wide link, ready |
+| `uo[4..6]` | Program outputs 4-6; on the wide link, bits 0-2 of the chip's data |
+| `uo[7]` | Host SPI MISO; on the wide link, bit 3 of the chip's data |
 | `uio[0..7]` | Program inputs and outputs 8-15 |
 
 All outputs are low and all `uio` pins are inputs until a program runs, and a halted engine
@@ -75,7 +85,7 @@ Registers 0 to 15 belong to the engine named in the command byte:
 | 1 | `FIFO` | Write: a byte for the program. Read: a byte from the program |
 | 2 | `FLAGS` | Bits 3:0: the flags the program has raised. Writing 1 to a bit clears it |
 | 3, 4 | `CLKDIV` | Clocks per tick, minus one; low byte first |
-| 5 | `PINCFG` | Bit 4: shift MSB first. Bits 3:0: side pin |
+| 5 | `PINCFG` | Bit 5: the CRC is CRC-32, and `CRC_POLY` and `CRC_CHECK` are ignored. Bit 4: shift MSB first. Bits 3:0: side pin |
 | 6 | `OPENDRAIN` | Bit n: `uio[n]` is open drain |
 | 7 | `ESC_PIN` | Bits 3:0: the pin that lets a wait give up |
 | 8 | `ESC_ADDR` | Where such a wait jumps to |
@@ -94,6 +104,8 @@ Registers 16 to 31 belong to the chip, whatever the engine bits say:
 | 18, 19 | `BLOCKS` | The engine that owns each block of program memory, two bits per block, block 0 in bits 1:0 of register 18 |
 | 20 | `PROG_ADDR` | Where the next instruction is written |
 | 21 | `PROG_DATA` | Write only. Instructions, high byte then low byte |
+| 22 | `LINK` | Bit 0: the wide link, from the next transaction on |
+| 23 | `DECODE` | Bit 0: the Manchester decoder is on |
 | 31 | `ID` | Read only: `0x53` |
 
 An engine's settings (registers 3 to 15) can only be written while it is halted, and an
@@ -101,6 +113,18 @@ instruction is only written into a block whose engine is halted, so one engine c
 while the others run. An engine runs only from its own blocks; the host keeps track of which
 blocks are in use (`host.Layout` in `sw/pemu/host.py`). A write to a full FIFO is dropped and a
 read from an empty one returns 0, so read `STATUS` first.
+
+### Wide link
+
+With `LINK` bit 0 set, the command byte still goes one bit at a time, and then each SCK carries
+four bits of a data byte, the high half first: into the chip on `ui[7]`, `ui[2]`, `ui[1]`, `ui[0]`
+and out of it on `uo[7..4]`. SCK keeps its limit of an eighth of the chip's clock, so a byte takes
+16 clocks.
+
+`uo[3]` is a handshake for `FIFO`, so that the host can stream in one transaction without reading
+`STATUS`. Sample it just before the first SCK edge of each byte. In a read, 1 means that the byte
+about to come is real; 0 means that the FIFO was empty, and nothing is taken from it. In a write,
+1 means that there is room for the byte. Programs cannot use `uo[3..6]` while the link is wide.
 
 ## How to test
 
@@ -157,6 +181,13 @@ a pull-up), TDI on `uio[1]`, TDO on `uio[2]` and TCK on `uio[3]`.
   transmitter raises `uio[1]` while it sends, which the receiver reads. Without a transceiver,
   `uio[0]` with a pull-up is the bus itself, and two transmitters and a receiver on one chip
   arbitrate there. 1 Mbit/s at 50 MHz; `clkdiv` 16 gives 125 kbit/s.
+
+- 10 Mbit/s Ethernet, 10BASE-T (`eth_tx.s` and `eth_rx.s` on two engines): a differential line
+  driver with its input on `uo[0]` and its enable on `uo[1]`, a differential receiver with its
+  output on `ui[3]`, and a 10BASE-T transformer between them and the cable. This has only been
+  simulated: no such circuit has been built. Run the chip at 40 MHz, turn on `DECODE` and the wide
+  link, and stream each frame (`sw/pemu/eth.py` builds them): the host must move a byte every
+  800 ns while a frame lasts, and have its read open before one arrives. Half duplex.
 
 Programs keep to the pins named in their source; a define moves them (for example
 `-D TX=uo5`), so several programs can share the Pmods.

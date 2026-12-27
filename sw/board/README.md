@@ -51,4 +51,5 @@ That is plenty for UART, SPI, I2C, JTAG, SWD, 1-Wire, PS/2 and the LEDs, whose p
 for the host. The USB host does not: while it sends a packet, it needs a byte every 5.3 us, and
 it must be read as fast while a reply arrives. Run the chip at 48 MHz for USB
 (`connect(tt, 48000000)`, and check `tt.auto_clocking_freq`), and expect to need a PIO-based
-SPI to keep up with it. Neither has been tried yet.
+SPI to keep up with it. Neither has been tried yet. Ethernet needs a byte every 800 ns, on the
+chip's wide link, which this driver does not support.

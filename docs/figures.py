@@ -135,9 +135,10 @@ body = ['<text x="24" y="32" class="title">The chip: an SPI host interface and f
 # host
 body.append('<rect x="250" y="50" width="260" height="44" rx="6" class="box"/>')
 body.append('<text x="380" y="69" class="lbl" text-anchor="middle" font-weight="600">pemu_host</text>')
-body.append('<text x="380" y="85" class="xs t2" text-anchor="middle">SPI mode 0 → one register access per clock</text>')
+body.append('<text x="380" y="85" class="xs t2" text-anchor="middle">SPI mode 0, or 4 bits wide → register accesses</text>')
 body.append('<text x="530" y="69" class="xs t2">SPI from the host computer</text>')
 body.append('<text x="530" y="83" class="xs t3 mono">ui[5..7], uo[7]</text>')
+body.append('<text x="530" y="97" class="xs t3 mono">wide: ui[0..2], uo[3..6]</text>')
 body.append('<line x1="380" x2="380" y1="94" y2="118" class="axis" stroke-width="1.5"/>')
 # cluster frame
 body.append('<rect x="24" y="118" width="712" height="330" rx="8" class="frame"/>')
@@ -165,22 +166,26 @@ for e in range(4):
     body.append(f'<rect x="{x}" y="222" width="{ew}" height="132" rx="6" class="box"/>')
     body.append(f'<rect x="{x}" y="222" width="5" height="132" rx="2" fill="{colors[e]}"/>')
     body.append(f'<text x="{x + 14}" y="242" class="lbl" font-weight="600">engine {e}</text>')
-    lines = ["X, Y: 8-bit scratch", "ISR, OSR: 8-bit shift", "CRC: 16 bits", "TX, RX FIFOs: 4 bytes",
+    lines = ["X, Y: 8-bit scratch", "ISR, OSR: 8-bit shift", "CRC: 16 or 32 bits", "TX, RX FIFOs: 4 bytes",
              "4 flags", "clock divider, settings"]
     for j, line in enumerate(lines):
         body.append(f'<text x="{x + 14}" y="{262 + 15 * j}" class="xs t2">{line}</text>')
 # pins
-body.append('<rect x="40" y="366" width="682" height="62" rx="6" class="box"/>')
-body.append('<text x="56" y="386" class="lbl" font-weight="600">Pins</text>')
-body.append('<text x="56" y="403" class="xs t2">outputs OR-ed, open-drain pulls AND-ed; every engine reads the pins as the chip drives them,</text>')
-body.append('<text x="56" y="417" class="xs t2">so one engine sees another\'s output on the next clock</text>')
+body.append('<rect x="40" y="366" width="163" height="62" rx="6" class="box"/>')
+body.append('<text x="54" y="386" class="lbl" font-weight="600">Line decoder</text>')
+body.append('<text x="54" y="403" class="xs t2">Manchester, on ui[3];</text>')
+body.append('<text x="54" y="417" class="xs t2">read as ui[0..2] when on</text>')
+body.append('<rect x="213" y="366" width="509" height="62" rx="6" class="box"/>')
+body.append('<text x="227" y="386" class="lbl" font-weight="600">Pins</text>')
+body.append('<text x="227" y="403" class="xs t2">outputs OR-ed, open-drain pulls AND-ed; every engine reads the pins as</text>')
+body.append('<text x="227" y="417" class="xs t2">the chip drives them, so one sees another\'s output on the next clock</text>')
 for x, a, b in [(150, "ui[0..7]", "in"), (380, "uo[0..6]", "out"), (610, "uio[0..7]", "in, out, open drain")]:
     body.append(f'<line x1="{x}" x2="{x}" y1="448" y2="470" class="axis" stroke-width="1.5"/>')
     body.append(f'<text x="{x}" y="486" class="sm mono" text-anchor="middle">{a}</text>')
     body.append(f'<text x="{x}" y="500" class="xs t2" text-anchor="middle">{b}</text>')
 (OUT / "chip.svg").write_text(svg(760, 514, "\n".join(body),
     "Block diagram. pemu_host turns SPI into register accesses for pemu_cluster, which holds the chip registers, "
-    "program memory of 8 blocks of 32 instructions, four engines, and the shared pins ui, uo and uio."))
+    "program memory of 8 blocks of 32 instructions, four engines, a Manchester line decoder, and the shared pins ui, uo and uio."))
 # --- 4. The USB device: two engines and the pins between them ------------------------------------
 
 body = ['<text x="24" y="32" class="title">The USB device: a receiver, and an engine that answers, joined by three pins</text>']

@@ -30,24 +30,24 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "IN0"
-  ui[1]: "IN1"
-  ui[2]: "IN2"
-  ui[3]: "IN3 (UART RX)"
+  ui[0]: "IN0 / wide host link D0"
+  ui[1]: "IN1 / wide host link D1"
+  ui[2]: "IN2 / wide host link D2"
+  ui[3]: "IN3 (UART RX, Ethernet RXD)"
   ui[4]: "IN4"
   ui[5]: "IN5 / host SPI CS (active low)"
   ui[6]: "IN6 / host SPI SCK"
-  ui[7]: "IN7 / host SPI MOSI"
+  ui[7]: "IN7 / host SPI MOSI, wide link D3"
 
   # Outputs
-  uo[0]: "OUT0"
-  uo[1]: "OUT1"
+  uo[0]: "OUT0 (Ethernet TXD)"
+  uo[1]: "OUT1 (Ethernet TXEN)"
   uo[2]: "OUT2"
-  uo[3]: "OUT3"
-  uo[4]: "OUT4 (UART TX)"
-  uo[5]: "OUT5"
-  uo[6]: "OUT6"
-  uo[7]: "host SPI MISO"
+  uo[3]: "OUT3 / wide host link ready"
+  uo[4]: "OUT4 (UART TX) / wide host link D0"
+  uo[5]: "OUT5 / wide host link D1"
+  uo[6]: "OUT6 / wide host link D2"
+  uo[7]: "host SPI MISO, wide link D3"
 
   # Bidirectional pins
   uio[0]: "IO8 (SPI CS)"

@@ -7,7 +7,7 @@ of it, and a mutation check then tests the tests.
 | --- | --- | --- |
 | Assembler and emulator | Hand-written expectations, one behaviour per test | `sw/tests/test_pemu.py` |
 | Chip model: four engines, shared memory and pins, host registers | Hand-written expectations | `sw/tests/test_chip.py`, `test_host.py` |
-| Firmware (UART, SPI, I2C, JTAG, WS2812, 1-Wire, PS/2, SWD) | Bus models that follow the protocol, not the program | `sw/tests/` |
+| Firmware, all twenty programs | Bus models that follow the protocol, not the program | `sw/tests/` |
 | Firmware on several engines at once | The same bus models, and each other | `sw/tests/test_multi.py` |
 | RTL: the four engines with their memory, pins and registers | The chip model, compared at every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
@@ -130,6 +130,33 @@ being right, the tests check:
   up endpoint 0 until it is polled, gaps of 2 and 7 bit times between the host's packets, and
   a host clock 0.5% off with each transition moved by up to 50 ns. The device answers 3.0 bit
   times after the EOP, and its transitions are within a tick of its clock.
+- **10 Mbit/s Ethernet** (`test_eth.py`, two engines on the chip model at 40 MHz, with the host
+  streaming over the wide link at 17 clocks a byte): a talker that puts frames and link pulses on
+  the line at times that are not tied to the chip's clock, with its own clock error and jitter,
+  and a listener that holds what the chip sends to the standard: 50 or 100 ns between edges, an
+  edge in the middle of every bit, an end mark of at least 250 ns, 9.6 us between frames, the
+  preamble and the FCS, and link pulses of 100 ns, 8 to 24 ms apart.
+  - Sending: 64, 65, 333 and 1,518 bytes; frames back to back, 9.6 to 12 us apart; waiting for
+    another station to finish; another station's carrier starting at each tick of the wait, long,
+    short, or as short as a link pulse; a collision at six points in a frame (it stops 32 bits
+    after it notices, and sends again after a restart); a host too slow, whose frame is cut short.
+  - Receiving: the same sizes; four frames 9.6 us apart from a clock 200 ppm off either way, with
+    each edge moved by up to 13.5 ns, at four phases; frames after link pulses, and with either
+    idle level; a frame with one bit wrong at three places, flagged; a host too slow, whose frame
+    is flagged and the next one good.
+  - Two chips, each sending to the other.
+
+  The limits come from the [UNH-IOL 10BASE-T test
+  suite](https://www.iol.unh.edu/sites/default/files/testsuites/ethernet/CL14_MAU/MAU_Test_Suite_v5.2.pdf)
+  (received edges 13.5 ns out, link pulses every 16 ms give or take 8) and the [CS8900A's
+  datasheet](https://www.manualsdir.com/manuals/466525/cirrus-logic-cs8900a.html?page=118) (the
+  same 13.5 ns, link pulses of 60 to 200 ns, 250 ns of end mark). The gap of 9.6 us, the jam of 32
+  bits and the clock tolerance of 100 ppm are quoted from memory of the standard.
+
+  Measured beyond the tests, on random frames of 64 to 1,518 bytes at random phases and clock
+  errors up to 200 ppm: with each edge moved at random by up to 5, 10, 12 or 13.5 ns, 300 of 300
+  arrived at each; at 15 ns, 214 of 300. With every edge off by the full amount, early or late at
+  random, 120 of 120 at 12 ns, 27 at 12.5 ns and 1 at 13.5 ns. No damaged frame was passed as good.
 
 ## Firmware on several engines
 
@@ -153,16 +180,17 @@ The chip model is the golden model. `test/engine/test_engine.py` runs programs i
 in `src/pemu_cluster.v` (four engines, the program memory, the pins and the host's registers) at
 the same time, with the same pin inputs and the same register accesses, one per clock at most,
 as the SPI interface makes them. At every tick these must be identical: each running engine's
-`pc`, `x`, `y`, `isr`, `osr` and delay counter, its FIFO levels and flags, `uo_out`, `uio_out`,
-`uio_oe` and the summary byte. Every register the host reads is also compared, before the clock
-edge that takes it.
+`pc`, `x`, `y`, `isr`, `osr`, CRC and delay counter, its FIFO levels and flags, `uo_out`,
+`uio_out`, `uio_oe`, the summary byte, the wide link's handshake and every register of the
+Manchester decoder. Every register the host reads is also compared, before the clock edge that
+takes it.
 
 Each program is loaded the way the host loads it: block owners, then the instructions, then the
 settings, then a start. A single program goes on a different engine and at a different address
 in each test, and the blocks it does not use are given to random engines, which must make no
 difference.
 
-Five kinds of run:
+Six kinds of run:
 
 - **The firmware.** Each of the fourteen programs that run alone, with its bus model attached, at its own clock
   divider and at a second one (one clock per tick for all but the SPI target, which needs
@@ -174,7 +202,9 @@ Five kinds of run:
   an SPI controller and WS2812 LEDs on four engines; and 30 sets of four random programs on
   four engines at once, sharing pins and fed by one host, compared at every clock. These must
   have had two engines driving one `uo` pin, two driving one `uio` pin, and one `uio` pin
-  driven high and low at once, at least 50 times each.
+  driven high and low at once, at least 50 times each. In half of the random sets the programs
+  read what the Manchester decoder makes of a random line, and a quarter of the random programs
+  use CRC-32.
 - **An engine started just after a write.** Program memory holds each write for a clock before
   it goes in (see the Tiny Tapeout flow below). An engine started on the clock after a word of
   its program is written must run its first word: the new one if that write was to the first
@@ -186,6 +216,9 @@ Five kinds of run:
 - **DALI:** the controller against two model gear, one 10% fast answering at 10.4 ms and one
   10% slow at 5.6 ms, and the gear against a controller model and another gear, each at one and
   three clocks per tick.
+- **Ethernet:** the decoder alone on frames with edges moved by up to 0, 13.5 and 40 ns (the last
+  loses its place often, which takes it through its rarest paths); and both programs, receiving a
+  good and a damaged frame, waiting, sending, and jamming on a collision.
 - **Directed tests for what random programs do not reach:** WATCHes of 256, 255 and 1 ticks,
   and the largest clock divider, 65,536 clocks a tick, then back to one, so that every bit of
   the divider's counter and of its setting goes both ways (coverage found that no test had
@@ -215,6 +248,13 @@ chip's clock, and device models sit on the program's pins.
   tests left fifteen of the top level's pin bits unused, so a swap of two pins in its wiring
   (three mutants, below) went unnoticed.
 
+- **The wide link:** at three SCK speeds, one of them the limit of clk/8: registers read and
+  written in a row, the handshake while an RX FIFO empties and a TX FIFO fills, a transaction cut
+  short after half a byte, and a change of width that only counts from the next transaction.
+- **Ethernet,** with the chip at 40 MHz and SCK at 5 MHz: three frames in, 9.6 us apart, from a
+  clock 200 ppm off with 13.5 ns of jitter, the middle one damaged; two frames out; a collision, and
+  the frame again after a restart. Once with short frames only, and once with frames of 1,518 bytes
+  among them.
 - **Host interface:** the ID and summary bytes at three SCK speeds (the fastest is 5.6 MHz,
   the limit of clk/8 is 6.25 MHz), settings read back for one engine and locked only while that
   engine runs, the run bits and block owners, FIFO limits, clearing one engine's FIFOs and not
@@ -268,6 +308,9 @@ it agrees on all 19 recordings:
 | USB device | the enumeration, SET_CONFIGURATION and a keyboard report, good CRCs |
 | DALI | commands by name, the level, two answers; the third, from two gear at once, is unreadable, as it should be |
 
+Ethernet is the one protocol it does not cover: sigrok has no decoder for 10BASE-T. Its frames'
+FCS is computed by Python's `zlib`.
+
 Three things to know about it:
 
 - To keep the simulation short, the tests run USB at 1/4.8 of its speed, and 1-Wire, PS/2 and
@@ -295,7 +338,7 @@ clock, for ever. Each runs in a few seconds; CI runs them on every push.
 | --- | --- | --- |
 | `pemu_fifo.v` | A queue of up to four entries, kept as a shift register | The same entries in the same order, and the same level, full, empty and oldest entry, whatever is written, read and cleared, including writes when full and reads when empty |
 | `pemu_progmem.v` (one block, 32 words) | The memory as it was before writes were held: it writes at once | Reads the same, clock for clock |
-| `pemu_host.v` | An SPI decoder that counts rising SCK edges from CS falling | When each register access happens and to which register, what is written, when a FIFO byte is taken, and what MISO shows on every rising edge, for any transaction and any CS or reset in the middle of one |
+| `pemu_host.v` | An SPI decoder that counts rising SCK edges from CS falling | When each register access happens and to which register, what is written, when a FIFO byte is taken, and what MISO shows on every rising edge, for any transaction and any CS or reset in the middle of one; and the same on the wide link, with its three extra lanes and its handshake |
 
 The assumptions are what the rest of the chip promises, and each is stated where it is made:
 the SPI host uses mode 0 (SCK low when CS falls); and the program memory's read address does
@@ -311,7 +354,7 @@ a program memory word could have been written that way, and a program loaded acr
 is lost anyway, but the claim was not true. The strobes are now gated with the reset, and the
 proof shows it.
 
-The proofs catch every mutant in these three modules on their own (13, `make mutation` runs
+The proofs catch every mutant in these three modules on their own (20, `make mutation` runs
 them as the `formal` group), including two that no simulation test can see: a register access
 on the first clock of a reset, and a FIFO that ignores CLEAR (the end-to-end tests clear FIFOs
 through `pemu_core.v`, whose own mutant is caught).
@@ -329,19 +372,21 @@ points are one set.
 
 | File | Lines | Branches | Condition terms | Toggles |
 | --- | --- | --- | --- | --- |
-| `pemu_cluster.v` | 17 of 17 | 14 of 14 | 34 of 34 | 1,134 of 1,134 |
-| `pemu_core.v` | 34 of 34 | 8 of 8 | 22 of 23 | 474 of 474 |
-| `pemu_engine.v` | 40 of 40 | 62 of 62 | 119 of 119 | 928 of 928 |
+| `pemu_cluster.v` | 21 of 21 | 16 of 16 | 38 of 38 | 1,162 of 1,162 |
+| `pemu_core.v` | 34 of 34 | 8 of 8 | 20 of 20 | 476 of 476 |
+| `pemu_engine.v` | 40 of 40 | 70 of 70 | 127 of 127 | 1,170 of 1,190 |
 | `pemu_fifo.v` | 1 of 1 | 6 of 6 | 9 of 9 | 134 of 134 |
-| `pemu_host.v` | 6 of 6 | 16 of 16 | 45 of 45 | 156 of 156 |
+| `pemu_host.v` | 6 of 6 | 22 of 22 | 54 of 54 | 178 of 178 |
+| `pemu_manchester.v` | 2 of 2 | 20 of 20 | 35 of 35 | 116 of 116 |
 | `pemu_progmem.v` | 2 of 2 | 8 of 8 | 7 of 7 | 136 of 136 |
-| `project.v` | 1 of 1 | | 3 of 4 | 235 of 238 |
-| all | 101 of 101 | 114 of 114 | 239 of 241 | 3,197 of 3,200 |
+| `project.v` | 3 of 3 | | 5 of 6 | 253 of 256 |
+| all | 109 of 109 | 150 of 150 | 295 of 296 | 3,625 of 3,648 |
 
-The five points missed cannot be reached, and the script names them and fails on any other:
-Tiny Tapeout's `ena`, which the design ignores and the tests hold high; the cluster's `uo[7]`,
-which MISO replaces and no program may drive; and three terms of the two `_unused` sinks that
-tell the linter a signal is unused on purpose, constant by design.
+The 24 points missed cannot be reached, and the script names them and fails on any other:
+twenty toggles of the ten bits that are 0 in the fixed upper halves of CRC-32's polynomial and
+check value; Tiny Tapeout's `ena`, which the design ignores and the tests hold high; the
+cluster's `uo[7]`, which MISO replaces and no program may drive; and a term of the `_unused` sink
+that tells the linter a signal is unused on purpose, constant by design.
 
 The first measurement found two gaps, both now closed:
 
@@ -356,15 +401,18 @@ The first measurement found two gaps, both now closed:
 ## Mutation check
 
 `test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 205 firmware
-mutants (39 of them in the USB device, 29 in DALI, 27 in CAN, 21 in the USB host, 13 in PS/2 and 13 in 1-Wire), 21 host-interface mutants (3 of them swap two pins in the top level's wiring) and 59 engine and cluster mutants (the engine's 27 from v2;
-20 for v3: the shared pins, the program memory blocks and their held writes, the start address
-and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its settings), and all
-285 are caught. The 13 mutants in the modules with formal
-properties, two of them only there, are also run against the proofs alone, and all are caught.
+runs the tests. A change the tests do not catch is a gap in the tests. There are 225 firmware
+mutants (39 of them in the USB device, 29 in DALI, 27 in CAN, 21 in the USB host, 20 in Ethernet,
+13 in PS/2 and 13 in 1-Wire), 32 host-interface mutants (11 of them in the wide link and the
+decoder's input, and 3 that swap two pins in the top level's wiring) and 82 engine and cluster
+mutants (the engine's 27 from v2; 20 for v3: the shared pins, the program memory blocks and their
+held writes, the start address and the registers; 12 for v4: WATCH, `in timeout`, the CRC unit
+and its settings; and 23 for Ethernet: the decoder and CRC-32), and all 339 are caught. The 20
+mutants in the modules with formal properties, two of them only there, are also run against the
+proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
-counts as caught. The whole check was last run after DALI was added, on the RTL and firmware of
-`8df7ac1`: every mutant was caught, one of them (a USB host that waits for ever) by that limit.
+counts as caught. The whole check was last run after Ethernet was added, on the RTL and firmware of
+`310284d`: every mutant was caught, one of them (a USB host that waits for ever) by that limit.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -458,6 +506,12 @@ The USB device, also on v4 frozen, found three gaps in its own tests and one in 
   it (both make D+ fall), so it acknowledged the packet. It now checks for SE0 there.
 - One mutant, which watched for the SYNC's bits 4 ticks late, survived because the receiver's
   window is 8 ticks either side and copes; it was replaced by one that changes the behaviour.
+
+Ethernet found one gap in its tests, now closed: three mutants that each dropped one of the
+transmitter's checks for a quiet line survived. The checks overlap, so a missing one only shows
+when a carrier shorter than the wait starts or ends on particular ticks. A test now starts one at
+every tick of the wait. Before that, its station model had found two faults in the first decoder
+(`docs/isa-notes.md`, "v4, frozen: Ethernet").
 
 DALI found two gaps in its tests, both closed: no backward frame with an edge missing, so a
 controller that carried on without a bit's middle edge passed; and no 24-bit frame whose third
@@ -603,8 +657,11 @@ Locally:
 
 - `make lint`: Verilator 5.050 with `-Wall` reports nothing. (`-Wno-DECLFILENAME` is needed
   because the template calls the top-level file `project.v`.)
-- `make synth`: Yosys maps the chip to about 18,000 generic gates and flip-flops (v2: 4,900),
-  with a longest path of 31 to 33 gates depending on the run (v2: 28). Before the held program
+- `make synth`: Yosys maps the chip to about 19,000 generic gates and flip-flops (v2: 4,900),
+  with a longest path of 30 to 33 gates depending on the run (v2: 28). Ethernet's additions took
+  it from 18,824 to 19,075, of which 93 are flip-flops, and the path from 30 to 32. With a made-up
+  130 nm library, whose delays let the mapper choose by time, the path was 6.2 ns before and 6.0 ns
+  after, and it is the same one: out of program memory, through an engine and back. Before the held program
   writes it was 19,400 and 29. The held write adds one 2-to-1 multiplexer to the fetch path.
   The rest of the difference is how ABC happens to map the same logic: with the held write but
   without that multiplexer, the path came out at 31. This is a rough guide only: it uses no IHP cells and
@@ -613,6 +670,11 @@ Locally:
 
 ## Not covered yet
 
+- The version with Ethernet has not been through the Tiny Tapeout flow: its layout, its timing and
+  the gate-level run of its tests are open. Two things in it are new to the flow: a flip-flop on the
+  falling edge of the clock, and an input (`ui[3]`) that is sampled on both edges.
+- Ethernet has only met models: no line driver, receiver, transformer or cable, and no real station.
+  The jitter is random; real jitter depends on the data.
 - No FPGA run. Formal properties cover the FIFOs, the program memory and the SPI interface,
   not the engine or the cluster: those are checked against the chip model in simulation.
 - The top level synchronises every input, so a program sees its inputs two clocks late. The

@@ -15,21 +15,24 @@ tiles.
 - **It is flexible.** The instruction set was designed by writing protocols against a software
   model, then frozen, and seven more protocols and modes were written with no new instruction.
   The hardest, a USB host, showed where it was weakest, so v4 added a timed wait for a change
-  and a CRC unit, and nothing else. v4 was frozen in turn, and CAN, a USB device and DALI needed
-  no change.
-- **It runs eleven protocols**, in eighteen programs and 995 instructions: UART, SPI in all four
-  modes, I2C, JTAG, SWD, WS2812, 1-Wire, PS/2, CAN, low-speed USB as host and as device, and
-  DALI. Several run at once.
+  and a CRC unit, and nothing else. v4 was frozen in turn, and CAN, a USB device, DALI and
+  Ethernet were written with no new instruction.
+- **It runs twelve protocols**, in twenty programs and 1,085 instructions: UART, SPI in all four
+  modes, I2C, JTAG, SWD, WS2812, 1-Wire, PS/2, CAN, DALI, and both of the competition's stretch
+  goals: low-speed USB, as host and as device, and 10 Mbit/s Ethernet. Several run at once.
+- **Ethernet was the one that needed hardware.** Its bits last four clocks, so the chip gained a
+  small line decoder, a wider host link and CRC-32, an estimated 1% of the area (section 3).
 - **Engines work together.** Each reads the pins as the others drive them, so two can share one
   protocol (the CAN node, the USB device) or test each other over the chip's own pins.
 - **It is verified in layers, each against something written independently of it:** bus models
   written from the standards, a golden model compared with the RTL on every clock, end-to-end
   tests on the RTL and the gate-level netlist, and three formal proofs. The tests reach every
-  line and branch, and tests and proofs together catch all 287 faults put in on purpose.
+  line and branch, and tests and proofs together catch all 341 faults put in on purpose.
   sigrok, an open-source logic analyser whose decoders were written by other people, reads the
-  right data off the chip's pins for all eleven protocols.
+  right data off the chip's pins for the eleven protocols it has a decoder for.
 - **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 2.7 ns of setup slack at
   the slow corner, and all 33 end-to-end tests on the gate-level netlist, in 67.9% of the area.
+  That was the version before Ethernet; the run with it is still to come.
   [The layout opens in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 
 Everything here can be rerun from the repository: `make test`, `make coverage`, `make formal`,
@@ -51,10 +54,10 @@ design, and `docs/verification.md` on the testing.
 
 ## 1. The chip
 
-![Block diagram: pemu_host turns SPI into register accesses for pemu_cluster, which holds the chip registers, eight blocks of program memory, four engines and the shared pins.](images/chip.svg)
+![Block diagram: pemu_host turns SPI into register accesses for pemu_cluster, which holds the chip registers, eight blocks of program memory, four engines, a line decoder and the shared pins.](images/chip.svg)
 
 - **Engines.** Each has two 8-bit scratch registers (X and Y), an input and an output shift
-  register (ISR and OSR), a 16-bit CRC register, a four-byte FIFO each way to the host, and four
+  register (ISR and OSR), a CRC register, a four-byte FIFO each way to the host, and four
   sticky flags. A 16-bit clock divider makes a tick of 1 to 65,536 clocks. Every instruction
   takes one tick plus a delay of 0 to 7, so the program sets the timing exactly.
 - **Program memory.** 256 instructions in eight blocks of 32. The host gives each block to an
@@ -62,9 +65,12 @@ design, and `docs/verification.md` on the testing.
 - **Pins.** An output is high if any engine drives it high; an open-drain pin is low if any
   engine pulls it low. Every engine reads the `uio` pins at the level the chip drives, so one
   engine sees another's output on the next clock.
+- **Line decoder.** For lines too fast to follow with a program, a Manchester decoder can listen
+  to `ui[3]`; programs then read its bit, strobe and carrier in place of `ui[0..2]`.
 - **Host interface.** SPI mode 0. During the command byte the chip clocks out a summary: which
   engines have data, and which have raised a flag. The host can halt, load and start one engine
-  while the others run. `docs/info.md` has the register map.
+  while the others run, and can widen the link to four bits a clock. `docs/info.md` has the
+  register map.
 
 ### 1.1 What is different from the RP2040's PIO
 
@@ -83,7 +89,7 @@ answer in time. So those decisions moved into the engines:
 | --- | --- | --- |
 | Engines and program memory | 4, sharing 32 instructions | 4, with 256 instructions between them |
 | Waiting for a pin | for a level, with no time limit | for a level, giving up if a second pin moves first; or for a change, giving up after a set time (`watch`) |
-| CRC | none (the RP2040's DMA has CRC-32 and CRC-16-CCITT, on the data it moves) | any CRC up to 16 bits, fed by the bits as they are shifted |
+| CRC | none (the RP2040's DMA has CRC-32 and CRC-16-CCITT, on the data it moves) | any CRC up to 16 bits, or CRC-32, fed by the bits as they are shifted |
 | Branches on | X, Y, a pin, whether the OSR has bits left | X, Y, a pin, the next data bit, an empty FIFO, a `watch` that gave up, the CRC |
 | Two engines driving one pin | the highest-numbered wins | the levels combine as wired logic, and every engine reads the result |
 
@@ -130,7 +136,8 @@ feature is used by at least one program.
 | v1 | UART RX, SPI target, I2C target | a target waits on one pin but must notice a second (CS, or a STOP); no compare; no way to report an error | v2: waits that give up (escape), `jmp empty`, `peek`, `jmp xney`, flags, 64 instructions |
 | v2, frozen | SPI modes 1-3, JTAG, WS2812, 1-Wire, PS/2, SWD | nothing stopped a protocol; program memory ran out first (PS/2 takes 63 of 64) | v3: four engines and 256 instructions, the instructions unchanged |
 | v3 | low-speed USB host | clock recovery took most of its 145 instructions, and it could not check a CRC before the handshake was due | v4: `watch`, `in timeout`, a CRC unit with `jmp crcok` |
-| v4, frozen | CAN node, USB device, DALI | nothing stopped them; CAN and the USB device need two engines, having more state than four registers hold | nothing yet |
+| v4, frozen | CAN node, USB device, DALI | nothing stopped them; CAN and the USB device need two engines, having more state than four registers hold | nothing |
+| v4, frozen | 10 Mbit/s Ethernet | a bit of four clocks is too short for a program to follow another station's clock, SPI is too slow to stream a frame, and its CRC has 32 bits | no instruction; around the engines, a line decoder, a wider host link and CRC-32 |
 
 Each round paid for itself. From v0 to v1 the I2C controller went from 10 instructions a bit to
 4. From v1 to v2 the SPI target's top speed went from 2.3 to 4.2 MHz. From v3 to v4 the USB
@@ -139,7 +146,7 @@ refusing them.
 
 v4 added only what USB showed, in a general form. `watch` waits for a change, not a level, so
 one receive loop serves both line states. The CRC unit takes its polynomial as a setting, so it
-does any CRC of up to 16 bits in either bit order, and parity too. Six programs use it.
+does any CRC of up to 16 bits in either bit order, and parity too. Seven programs use it.
 
 ### 2.3 Spending the area: v3
 
@@ -167,6 +174,7 @@ against an instruction set that was not changed for them.
 | CAN node, on v4 | `can_tx.s` and `can_rx.s`, on two engines | 64 and 126 | none |
 | Low-speed USB device, on v4 | `usb_dev_rx.s` and `usb_dev.s`, on two engines | 64 and 185 | none |
 | DALI controller and control gear, on v4 | `dali.s` and `dali_gear.s` | 80 and 77 | none |
+| 10 Mbit/s Ethernet station, on v4 | `eth_tx.s` and `eth_rx.s`, on two engines | 56 and 34 | none, but three additions around the engines |
 
 Most of the work is done by general features: side-set for clocks, open-drain pins, `jmp osr` to
 read control bits from the host, and waits that give up. Some protocols needed a trick:
@@ -243,6 +251,36 @@ nothing else here does: Manchester, with an edge in the middle of every bit.
 It was written and tested in one working session (section 9), and the instruction set was not
 touched.
 
+### 10 Mbit/s Ethernet, and where programs stop
+
+This is the competition's other stretch goal, and it is past what a program here can do alone. At
+40 MHz a bit of 10BASE-T lasts four clocks and a frame up to 48,576. An earlier version of this
+document concluded that it did not fit, because a frame of 1,518 bytes would have to wait on a
+chip with four-byte FIFOs. It does not have to wait: the host can stream it. Three things were
+missing for that, and each went in as something any program can use, not as an Ethernet block:
+
+- **A line decoder.** To send, a program toggles a pin every two clocks. To receive, it would have
+  to follow another station's clock as well. The decoder samples the line on both clock edges, eight
+  times a bit, takes the edge in the middle of each bit, and corrects its own clock by an eighth of
+  each edge's error.
+- **A wide link.** Four bits per SCK, and a handshake that says whether each byte is real or
+  has room. A byte takes 16 clocks and lasts 32 on the line, so four-byte FIFOs are enough.
+- **CRC-32**, as a mode of the CRC unit.
+
+The programs do the rest. `eth_tx.s` waits for 9.7 us of quiet, sends the frame and its end mark,
+watches for another station while it sends, jams if there is one, and keeps the link alive with a
+pulse every 15 ms. `eth_rx.s` finds the start of a frame, passes on its bytes and checks its CRC.
+The host backs off after a collision.
+
+Frames of 64 to 1,518 bytes go both ways, with only the standard's 9.6 us between them. The
+standard has a receiver take edges up to 13.5 ns out of place ([UNH-IOL's test
+suite](https://www.iol.unh.edu/sites/default/files/testsuites/ethernet/CL14_MAU/MAU_Test_Suite_v5.2.pdf),
+test 14.2.2). With each edge moved at random by up to that much, and the clocks up to 200 ppm
+apart, all of 300 frames arrived. If every edge is off by the full amount, early or late at
+random, it holds to 12 ns.
+
+All of it adds 93 flip-flops to 5,691, and about 160 gates to 13,100 (generic gates, from Yosys).
+
 ## 4. The protocols
 
 | Protocol | Role | Settings tested | Tested against |
@@ -258,10 +296,11 @@ touched.
 | USB 1.1 low speed | host | enumeration, reports, NAKs, timeouts, clock and jitter tolerance, a device unplugged | a device model with its own decoder and CRCs |
 | USB 1.1 low speed | device (two engines): a keyboard | enumeration, reports, NAKs, stalls, bad CRCs, stuffing errors, lost ACKs, resets, jitter | a host model that checks turnaround, timing, stuffing and CRCs |
 | DALI (IEC 62386) | controller and control gear | 16- and 24-bit frames, answers across the reply window, half bits from 333 to 500 us, colliding answers, the random address search | gear and controller models that decode by the standard's tables |
+| Ethernet, 10BASE-T | half-duplex station (two engines) | 64 to 1,518 bytes, collisions, back-to-back frames, damaged frames, link pulses, jitter, clocks 200 ppm apart, a slow host | a station model that checks every pulse, gap and FCS it hears; two chips talking |
 | CAN 2.0 | node (two engines) | 1 Mbit/s and 125 kbit/s; sends all four kinds of frame, receives standard data frames; arbitration, a clock 1% off, bad CRCs, stuff errors | CAN nodes that arbitrate and signal errors, and each other |
 
-Every program runs in the emulator, on the chip model, on the RTL in lockstep with the model,
-and end to end through the chip's pins, on the gate-level netlist too.
+Every program runs on the chip model, on the RTL in lockstep with the model, and end to end
+through the chip's pins; on the gate-level netlist too, except for Ethernet, whose run is to come.
 
 ## 5. What four engines make possible
 
@@ -271,7 +310,7 @@ and end to end through the chip's pins, on the gate-level netlist too.
 - **One protocol on two engines.** A CAN node is a transmitter and a receiver sharing one pin.
   The USB device is a pipeline: the receiver hands each decoded bit to a second engine on
   internal pins, and that engine raises the receiver's packet pin while it answers, which tells
-  the receiver to leave the bus alone.
+  the receiver to leave the bus alone. An Ethernet station is a sender and a receiver.
 - **The chip tests itself.** The I2C controller and target talk over the chip's own pins, with
   only pull-ups outside; so do the SPI controller and target, and the DALI controller and gear.
   With every block in use, two CAN transmitters and a receiver arbitrate on one pin, the lower
@@ -294,8 +333,8 @@ and end to end through the chip's pins, on the gate-level netlist too.
 | How much of the RTL the tests reach | Verilator's line, branch, condition and toggle counts | `test/coverage.py` |
 | All of the tests | deliberately broken RTL and firmware | `test/mutation.py` |
 
-There are 506 software tests, 52 lockstep tests, 33 end-to-end tests, 19 sigrok checks, three
-formal proofs and 287 mutants. The RTL tests pass on two simulators, Icarus Verilog and
+There are 538 software tests, 56 lockstep tests, 38 end-to-end tests, 19 sigrok checks, three
+formal proofs and 341 mutants. The RTL tests pass on two simulators, Icarus Verilog and
 Verilator. All of it uses open-source tools.
 
 ### 6.2 Bus models, and a second opinion
@@ -308,13 +347,13 @@ open-drain lines take time to rise, as a pull-up charging a cable does.
 
 But the models and the firmware were written for the same project, so both could share one
 misreading of a standard. [sigrok](https://sigrok.org) is a check on that: an open-source logic
-analyser, with protocol decoders written by other people for use on real hardware.
-`make sigrok` records the chip's pins during the end-to-end tests, hands each bus to sigrok, and
-compares all it reports, errors included, with what the test sent. It agrees on all 19
-recordings, which cover all eleven protocols: for example, it names the USB device's packets
-down to the keyboard report, reads the CAN frames with their acknowledgements, and calls the
-DALI commands "Query Ballast" and "Query Level". It checks what the signals say, not their
-timing margins, which stay the bus models' job.
+analyser, with protocol decoders written by other people for use on real hardware. `make sigrok`
+records the chip's pins during the end-to-end tests, hands each bus to sigrok, and compares all
+it reports, errors included, with what the test sent. It agrees on all 19 recordings, which
+cover every protocol but Ethernet, for which it has no decoder. For example, it names the USB
+device's packets down to the keyboard report, reads the CAN frames with their acknowledgements,
+and calls the DALI commands "Query Ballast" and "Query Level". It checks what the signals say,
+not their timing margins, which stay the bus models' job.
 
 ### 6.3 The golden model and lockstep
 
@@ -333,7 +372,7 @@ every stall, and every way a `wait` or `watch` can end, at least 50 times each.
 
 `test/test.py` uses only the chip's pins. An SPI host, with a clock that does not line up with
 the chip's, loads firmware and talks to device models on the pins. The same tests run on the
-gate-level netlist from the Tiny Tapeout flow: in the last run 33 of 33 passed.
+gate-level netlist from the Tiny Tapeout flow: in the last run, before Ethernet, 33 of 33 passed.
 
 ### 6.5 Formal proofs
 
@@ -346,7 +385,8 @@ the two agree.
   replaced, given a read address that holds still for a clock after a write, which the cluster
   guarantees.
 - **The SPI interface** makes each register access when, where and with the data its description
-  says, for any transaction, including one cut short by CS or reset. Its proof found that a
+  says, for any transaction, on the narrow link and the wide one, including one cut short by CS or
+  reset. Its proof found that a
   reset landing on the last SCK edge of a byte could still make an access, which a comment said
   could not happen.
 
@@ -356,20 +396,21 @@ the two agree.
 
 | RTL | Lines | Branches | Condition terms | Toggles |
 | --- | --- | --- | --- | --- |
-| reached by the tests | 101 of 101 | 114 of 114 | 239 of 241 | 3,197 of 3,200 |
+| reached by the tests | 109 of 109 | 150 of 150 | 295 of 296 | 3,625 of 3,648 |
 
-The five points missed cannot be reached; the script names them, says why, and fails if anything
-else is missed. The first measurement found two gaps, now closed. No end-to-end test used
-fifteen of the top level's pin bits, so three mutants that swap two pins there survived all of
-them. And no test had used a clock divider above a few thousand, so its top bits never counted.
+The 24 points missed cannot be reached (20 are toggles of bits that are always 0 in CRC-32's
+constants); the script names them, says why, and fails if anything else is missed. The first
+measurement found two gaps, now closed. No end-to-end test used fifteen of the top level's pin
+bits, so three mutants that swap two pins there survived all of them. And no test had used a
+clock divider above a few thousand, so its top bits never counted.
 
 ### 6.7 Testing the tests
 
 `test/mutation.py` makes one small change at a time to the RTL or a firmware program and runs
-the tests; a change that survives is a gap in the tests. There are 205 firmware mutants, 21 in
-the host interface and the top level, and 59 in the engines and cluster, and all 285 are
-caught. The 13 mutants in the modules with formal properties are also run against the proofs
-alone, and all are caught; two of them no simulation test can see, which makes 287 in all.
+the tests; a change that survives is a gap in the tests. There are 225 firmware mutants, 32 in
+the host interface and the top level, and 82 in the engines and cluster, and all 339 are
+caught. The 20 mutants in the modules with formal properties are also run against the proofs
+alone, and all are caught; two of them no simulation test can see, which makes 341 in all.
 
 ### 6.8 What the verification found
 
@@ -382,9 +423,10 @@ Each of these was found by the process, not by reading code:
 | a USB host model | in the USB device, an idle loop that could start decoding two bits late, and a report pushed before the answer it described, so a restart it prompted could cut off an ACK |
 | a CAN node model | three timing mistakes, each of which would have stopped a real network: an idle wait longer than the gap between frames, resynchronising on late edges during arbitration, and a SOF a few ticks behind another node's |
 | DALI gear models, and the chip commissioning its own gear | the controller could miss a start bit on a watch's first tick, or between two watches; the gear waited longer after a collision than a controller may before its next frame |
+| an Ethernet station model with jitter | the first line decoder set its clock afresh at every edge, and lost frames with edges 8 ns out of place; and two bits close together came out as one strobe |
 | a formal proof | the host interface could make a register access on the first clock of a reset |
 | mutation | the USB device's receiver took an EOP straight after six 1s for the stuffed 0 that should come first, so it acknowledged a packet with a stuffing error |
-| mutation | an instruction in `jtag.s` that did nothing, a USB driver that could ask again for ever, and seventeen gaps in the tests, each now closed (`docs/verification.md` lists them) |
+| mutation | an instruction in `jtag.s` that did nothing, a USB driver that could ask again for ever, and eighteen gaps in the tests, each now closed (`docs/verification.md` lists them) |
 | the Tiny Tapeout flow | the write path to program memory, which fanned out to every word (section 7) |
 
 ### 6.9 What is not covered
@@ -397,12 +439,13 @@ Each of these was found by the process, not by reading code:
   not model that; programs at one or two clocks per tick have to allow for it.
 - The bus models have rise times or jitter but are otherwise ideal: no ringing, and no noise but
   one 1-Wire bit flipped on purpose.
+- Ethernet has met only models: no line driver, transformer or cable, and no real station.
 
 ## 7. Getting it through the flow
 
 Every push runs the Tiny Tapeout flow: synthesis, place and route at 8x4 tiles with a 20 ns
 clock, precheck, and the end-to-end tests on the gate-level netlist. Every version below passed
-all of it, with no setup or hold violation.
+all of it, with no setup or hold violation. The version with Ethernet has not been through it yet.
 
 | | v1 | v2 | v3 | v3, held writes | v3 + USB | v4 | v4, now |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -440,7 +483,7 @@ real loads and passes, and the precheck accepts them. About a third of the area 
 - **Drive the real chip:** `sw/pemu/host.py` builds every SPI transaction and places programs in
   free blocks. `sw/board/pemu_board.py` does the same in MicroPython on the demo board.
 - **Protocol drivers for the host** are in `sw/pemu/`: `jtag.py`, `onewire.py`, `swd.py`,
-  `usb.py`, `usb_dev.py`, `can.py` and `dali.py`.
+  `usb.py`, `usb_dev.py`, `can.py`, `dali.py` and `eth.py`.
 
 ## 9. How AI was used
 
@@ -476,6 +519,9 @@ the sessions show that rule catching real errors:
   a register access could happen during reset (section 6.5).
 - **Tests weaker than they looked.** Mutation testing found bus models that were too lenient,
   and cases no test reached; coverage found pins no end-to-end test used (sections 6.6 to 6.8).
+- **A wrong conclusion.** This document said that 10 Mbit/s Ethernet could not fit, on the
+  assumption that the chip had to store a frame. When the author asked for a full build all the
+  same, the assumption did not hold (section 3).
 - **Stale statements.** After v4 its documents and a test comment still said the USB host took
   five blocks of program memory, a v3 figure; it is four. The test now checks the real number.
 - **Tool surprises.** Yosys turned the first version of the held-write memory into a transparent
@@ -502,18 +548,15 @@ What still limits the programs:
   remote CAN frames, rather than skipping them, would not fit beside the transmitter.
 - **No call and return.** The PS/2 host repeats its receive and send loops.
 
-**10 Mbit Ethernet,** the competition's other stretch goal, does not fit this chip:
+What limits Ethernet:
 
-- The host link carries at most 6.25 Mbit/s (its clock may be an eighth of the chip's 50 MHz),
-  and an Ethernet frame cannot pause while more arrives.
-- A frame of up to 1,518 bytes would have to wait on the chip, whose FIFOs hold four bytes each
-  and whose whole program memory is 512 bytes.
-- Half a Manchester bit is 50 ns, two and a half clocks, too few to follow another station's
-  clock with a program; USB has 32 ticks a bit here, and CAN 25.
-- Its CRC has 32 bits, and the CRC unit 16.
-
-It would take an SRAM packet buffer, a wider host bus and a line decoder in hardware, which is a
-network interface and not a more flexible engine.
+- **The host has to keep up,** moving a byte every 800 ns while a frame lasts. The MicroPython
+  driver cannot, and a driver that can is not written.
+- **It takes the whole chip's clock.** Ethernet needs 40 MHz and USB 48, so the two cannot run
+  together. The wide link also takes seven pins from programs.
+- **One line, at one speed.** The decoder does Manchester code at four clocks a bit, and nothing
+  else.
+- **Half duplex only,** and with every edge off by the full 13.5 ns the receiver loses frames.
 
 Not done yet:
 
@@ -522,7 +565,7 @@ Not done yet:
   token's PID check bits.
 - DALI with several controllers: the controller does not watch for a collision while it sends.
 - An SRAM macro instead of flip-flop program memory.
-- A run on the demo board, and a fast SPI for the board driver, which USB will need.
+- A run on the demo board, and a fast SPI for the board driver, which USB and Ethernet will need.
 
 ## Where things are
 
@@ -530,7 +573,7 @@ Not done yet:
 | --- | --- |
 | `src/` | RTL; the formal properties sit at the end of three of its files |
 | `sw/pemu/` | instruction set, assembler, emulator, chip model, host side, protocol drivers |
-| `sw/programs/` | the eighteen programs |
+| `sw/programs/` | the twenty programs |
 | `sw/tests/` | bus models and the software tests |
 | `sw/board/` | the MicroPython driver for the demo board |
 | `test/` | end-to-end tests, lockstep tests (`test/engine/`), the sigrok, coverage and mutation checks |
