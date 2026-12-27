@@ -3,7 +3,7 @@
 
 VENV := $(CURDIR)/.venv/bin
 
-SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
+SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v pemu_manchester.v
 
 .PHONY: test test-sw test-rtl coverage formal mutation sigrok lint synth clean
 

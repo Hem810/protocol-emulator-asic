@@ -28,6 +28,9 @@ module tb_cluster ();
 
   reg  [7:0] ui_in;
   reg  [7:0] uio_in;
+  reg        rxd_half;
+  wire       bus_room;
+  wire       link_wide;
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
@@ -44,8 +47,11 @@ module tb_cluster ();
       .bus_rdata (bus_rdata),
       .bus_rvalid(bus_rvalid),
       .summary   (summary),
+      .bus_room  (bus_room),
+      .link_wide (link_wide),
       .ui_in     (ui_in),
       .uio_in    (uio_in),
+      .rxd_half  (rxd_half),
       .uo_out    (uo_out),
       .uio_out   (uio_out),
       .uio_oe    (uio_oe)

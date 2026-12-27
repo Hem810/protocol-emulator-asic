@@ -32,11 +32,14 @@ module pemu_cluster (
     input  wire       bus_rd,      // the host has taken bus_rdata: a FIFO byte leaves its FIFO
     output reg  [7:0] bus_rdata,   // the register's value, for the host to read
     output wire       bus_rvalid,  // bus_rdata is a FIFO byte (the FIFO is not empty)
+    output wire       bus_room,    // the engine's TX FIFO has room for a byte
+    output reg        link_wide,   // the host wants data bytes four bits at a time
     output wire [7:0] summary,     // bit n: engine n has bytes for the host; bit 4 + n: it set a flag
 
     // Pins. The inputs must already be synchronised to clk.
     input  wire [7:0] ui_in,
     input  wire [7:0] uio_in,
+    input  wire       rxd_half,    // ui_in[3] half a clock earlier, for the Manchester decoder
     output wire [7:0] uo_out,
     output wire [7:0] uio_out,
     output wire [7:0] uio_oe
@@ -47,6 +50,7 @@ module pemu_cluster (
 
   localparam [4:0] REG_FIFO = 5'd1, REG_CTRL = 5'd16, REG_CLEAR = 5'd17, REG_BLOCKS_LO = 5'd18;
   localparam [4:0] REG_BLOCKS_HI = 5'd19, REG_PROG_ADDR = 5'd20, REG_PROG_DATA = 5'd21, REG_ID = 5'd31;
+  localparam [4:0] REG_LINK = 5'd22, REG_DECODE = 5'd23;
   localparam [7:0] ID = 8'h53;
 
   wire       engine_reg = !bus_reg[4];
@@ -59,6 +63,7 @@ module pemu_cluster (
   reg [         7:0] prog_addr;
   reg                have_hi;  // the high byte of an instruction has arrived
   reg [         7:0] prog_hi;
+  reg                decode_on;  // the Manchester decoder is on
 
   wire [ENGINES-1:0] clear = (global_wr && bus_reg == REG_CLEAR) ? bus_wdata[ENGINES-1:0] : {ENGINES{1'b0}};
 
@@ -75,6 +80,8 @@ module pemu_cluster (
       prog_addr <= 8'd0;
       have_hi   <= 1'b0;
       prog_hi   <= 8'd0;
+      link_wide     <= 1'b0;
+      decode_on     <= 1'b0;
     end else begin
       if (!bus_sel) have_hi <= 1'b0;
       if (global_wr) begin
@@ -84,6 +91,8 @@ module pemu_cluster (
           REG_BLOCKS_LO: owner[7:0] <= bus_wdata;
           REG_BLOCKS_HI: owner[15:8] <= bus_wdata;
           REG_PROG_ADDR: prog_addr <= bus_wdata;
+          REG_LINK: link_wide <= bus_wdata[0];
+          REG_DECODE: decode_on <= bus_wdata[0];
           REG_PROG_DATA: begin
             if (!have_hi) begin
               prog_hi <= bus_wdata;
@@ -105,6 +114,7 @@ module pemu_cluster (
   wire [  16*ENGINES-1:0] instr;
   wire [   8*ENGINES-1:0] core_rdata;
   wire [     ENGINES-1:0] rx_ready;
+  wire [     ENGINES-1:0] tx_full;
   wire [     ENGINES-1:0] flagged;
   wire [   8*ENGINES-1:0] core_uo;
   wire [   8*ENGINES-1:0] core_uio_out;
@@ -127,6 +137,7 @@ module pemu_cluster (
           .wdata     (bus_wdata),
           .rdata     (core_rdata[8*e+:8]),
           .rx_ready  (rx_ready[e]),
+          .tx_full   (tx_full[e]),
           .flagged   (flagged[e]),
           .fetch_addr(fetch_addr[8*e+:8]),
           .instr     (instr[16*e+:16]),
@@ -190,7 +201,22 @@ module pemu_cluster (
   assign uo_out  = uo_any;
   assign uio_oe  = oe_any;
   assign uio_out = high_any;
-  assign level   = {(oe_any & high_any) | (~oe_any & uio_in), ui_in};
+
+  // While the Manchester decoder is on, what it finds takes the place of ui[2:0].
+  wire decoded_data, decoded_strobe, decoded_carrier;
+  pemu_manchester u_manchester (
+      .clk    (clk),
+      .rst_n  (rst_n),
+      .on     (decode_on),
+      .half   (rxd_half),
+      .full   (ui_in[3]),
+      .data   (decoded_data),
+      .strobe (decoded_strobe),
+      .carrier(decoded_carrier)
+  );
+  wire [2:0] ui_low = decode_on ? {decoded_carrier, decoded_strobe, decoded_data} : ui_in[2:0];
+
+  assign level   = {(oe_any & high_any) | (~oe_any & uio_in), ui_in[7:3], ui_low};
 
   // ---- Register reads -------------------------------------------------------
 
@@ -204,12 +230,15 @@ module pemu_cluster (
         REG_BLOCKS_LO: bus_rdata = owner[7:0];
         REG_BLOCKS_HI: bus_rdata = owner[15:8];
         REG_PROG_ADDR: bus_rdata = prog_addr;
+        REG_LINK:      bus_rdata = {7'd0, link_wide};
+        REG_DECODE:    bus_rdata = {7'd0, decode_on};
         REG_ID:        bus_rdata = ID;
         default:       bus_rdata = 8'h00;
       endcase
   end
 
   assign bus_rvalid = engine_reg && bus_reg[3:0] == REG_FIFO[3:0] && rx_ready[bus_engine];
+  assign bus_room   = !tx_full[bus_engine];
   assign summary    = {flagged, rx_ready};
 
 endmodule

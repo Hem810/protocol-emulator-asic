@@ -5,6 +5,7 @@ follow the protocol, not the firmware, so an ordering or timing mistake in a
 program shows up as a wrong transaction or a failed assertion.
 """
 
+import zlib
 from pemu.emu import Emu
 
 
@@ -2325,3 +2326,126 @@ class DaliController:
         for gen in gens:
             results.append((yield from gen))
         return results
+
+
+# --- 10 Mbit/s Ethernet (10BASE-T, IEEE 802.3 clause 14) ----------------------
+# Times are in ns. Line levels are what a receiver or a line driver shows: 1 while the
+# pair is driven positive. FCSs come from zlib and not from the chip's side of the code.
+
+
+class EthernetTalker:
+    """A station's transmitter: the level its frames and link pulses put on the pair.
+
+    ppm is how far its clock is off; jitter how far each edge may be from its place;
+    after a frame's end mark the line goes back to `idle`, as the receiver shows it.
+    """
+
+    BIT = 100.0
+    END_MARK = 300.0
+
+    def __init__(self, ppm: float = 0, jitter: float = 0, idle: int = 0, rng=None):
+        self.bit = self.BIT / (1 + ppm / 1e6)
+        self.jitter = jitter
+        self.idle = idle
+        self.rng = rng
+        self.edges: list[tuple[float, int]] = []  # (time, level from then on)
+        self.busy_until = 0.0
+        self._next = 0
+        self._level = idle
+
+    def _drive(self, time: float, level: int) -> None:
+        if (self.edges[-1][1] if self.edges else self.idle) != level:
+            offset = self.rng.uniform(-self.jitter, self.jitter) if self.jitter else 0
+            self.edges.append((time + offset, level))
+
+    def send(self, data: bytes, at: float) -> float:
+        """Put the bytes on the line from time `at`, then the end mark. Returns when that ends."""
+        assert at >= self.busy_until
+        time = at
+        for byte in data:
+            for bit in range(8):
+                value = (byte >> bit) & 1
+                self._drive(time, 1 - value)  # the first half is the opposite of the bit
+                self._drive(time + self.bit / 2, value)
+                time += self.bit
+        self._drive(time, 1)
+        time += self.END_MARK
+        self._drive(time, self.idle)
+        self.busy_until = time
+        return time
+
+    def link_pulse(self, at: float) -> None:
+        assert at >= self.busy_until
+        self._drive(at, 1)
+        self._drive(at + 100, 0)
+        self.busy_until = at + 100
+
+    def level(self, time: float) -> int:
+        """The level at `time`. Ask in order of time."""
+        while self._next < len(self.edges) and self.edges[self._next][0] <= time:
+            self._level = self.edges[self._next][1]
+            self._next += 1
+        return self._level
+
+
+class EthernetListener:
+    """What a station hears from a line driver (TXD and its enable), a sample per clock.
+
+    Checks every time the standard sets for a transmitter, decodes the frames, and
+    checks their preamble and FCS. Anything else, like a frame cut short by a jam, is
+    in `jammed`.
+    """
+
+    def __init__(self, sample_ns: float):
+        self.sample = sample_ns
+        self.time = 0.0
+        self.frames: list[bytes] = []  # destination to FCS
+        self.starts: list[float] = []  # when each transmission started, frames and jams alike
+        self.ends: list[float] = []
+        self.pulses: list[float] = []  # when each link pulse came
+        self.jammed: list[int] = []  # bits sent, for each transmission that was not a frame
+        self._runs: list[list] | None = None  # [level, samples] while the driver is on
+        self._start = 0.0
+
+    def step(self, txd: int, enable: int) -> None:
+        self.time += self.sample
+        if enable:
+            if self._runs is None:
+                self._runs, self._start = [], self.time
+            if self._runs and self._runs[-1][0] == txd:
+                self._runs[-1][1] += 1
+            else:
+                self._runs.append([txd, 1])
+        elif self._runs is not None:
+            runs, self._runs = self._runs, None
+            self._transmission([(level, count * self.sample) for level, count in runs])
+
+    def _transmission(self, runs: list[tuple[int, float]]) -> None:
+        if len(runs) == 1:
+            level, length = runs[0]
+            assert level == 1 and 75 <= length <= 125, f"a link pulse is 100 ns high, not {length} at {level}"
+            assert not self.pulses or 8e6 <= self._start - self.pulses[-1] <= 24e6 or self.ends, "link pulses 8 to 24 ms apart"
+            self.pulses.append(self._start)
+            return
+        level, mark = runs[-1]
+        assert level == 1 and mark >= 250, f"the end mark is at least 250 ns high, not {mark}"
+        halves = []
+        for level, length in runs[:-1]:
+            assert length in (50.0, 100.0), f"{length} ns between edges"
+            halves += [level] * round(length / 50)
+        halves += [1] * (len(halves) % 2)  # the last bit was a 1, and ran into the end mark
+        bits = []
+        for first, second in zip(halves[::2], halves[1::2]):
+            assert first != second, f"no edge in the middle of bit {len(bits)}"
+            bits.append(second)
+        if self.ends:
+            assert self._start - self.ends[-1] >= 9600, "at least 9.6 us between frames"
+        self.starts.append(self._start)
+        self.ends.append(self.time - mark)
+        data = bytes(sum(bit << n for n, bit in enumerate(bits[i : i + 8])) for i in range(0, len(bits) - 7, 8))
+        body = data[8:]
+        whole = len(bits) % 8 == 0 and data[:8] == b"\x55" * 7 + b"\xd5" and len(body) >= 64
+        if whole and zlib.crc32(body[:-4]).to_bytes(4, "little") == body[-4:]:
+            self.frames.append(body)
+        else:
+            self.jammed.append(len(bits))

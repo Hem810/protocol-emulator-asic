@@ -23,6 +23,7 @@ module pemu_core (
     input  wire [ 7:0] wdata,
     output reg  [ 7:0] rdata,
     output wire        rx_ready,    // the RX FIFO holds a byte (so a FIFO read returns one)
+    output wire        tx_full,     // the TX FIFO has no room
     output wire        flagged,     // a flag is set
 
     // Program memory: instr is the word at the address fetched on the previous clock.
@@ -46,6 +47,7 @@ module pemu_core (
 
   reg [15:0] cfg_clkdiv;
   reg        cfg_msb_first;
+  reg        cfg_crc32;
   reg [ 3:0] cfg_side_pin;
   reg [ 7:0] cfg_opendrain;
   reg [ 3:0] cfg_esc_pin;
@@ -60,6 +62,7 @@ module pemu_core (
     if (!rst_n) begin
       cfg_clkdiv    <= 16'd0;
       cfg_msb_first <= 1'b0;
+      cfg_crc32     <= 1'b0;
       cfg_side_pin  <= 4'd0;
       cfg_opendrain <= 8'd0;
       cfg_esc_pin   <= 4'd0;
@@ -74,6 +77,7 @@ module pemu_core (
         REG_CLKDIV_L: cfg_clkdiv[7:0] <= wdata;
         REG_CLKDIV_H: cfg_clkdiv[15:8] <= wdata;
         REG_PINCFG: begin
+          cfg_crc32     <= wdata[5];
           cfg_msb_first <= wdata[4];
           cfg_side_pin  <= wdata[3:0];
         end
@@ -104,11 +108,6 @@ module pemu_core (
   wire [7:0] rx_head;
   wire       rx_empty;
   wire [2:0] rx_level;
-
-  // The host and the engine each see one end of a FIFO; this flag belongs
-  // to the other end.
-  wire       tx_full;
-  wire       _unused = &{tx_full, 1'b0};
 
   assign rx_ready = !rx_empty;
 
@@ -157,7 +156,7 @@ module pemu_core (
       REG_FLAGS:     rdata = {4'd0, flags};
       REG_CLKDIV_L:  rdata = cfg_clkdiv[7:0];
       REG_CLKDIV_H:  rdata = cfg_clkdiv[15:8];
-      REG_PINCFG:    rdata = {3'd0, cfg_msb_first, cfg_side_pin};
+      REG_PINCFG:    rdata = {2'd0, cfg_crc32, cfg_msb_first, cfg_side_pin};
       REG_OPENDRAIN: rdata = cfg_opendrain;
       REG_ESC_PIN:   rdata = {4'd0, cfg_esc_pin};
       REG_ESC_ADDR:  rdata = cfg_esc_addr;
@@ -189,6 +188,7 @@ module pemu_core (
       .cfg_last     (cfg_last),
       .cfg_crc_poly (cfg_crc_poly),
       .cfg_crc_check(cfg_crc_check),
+      .cfg_crc32    (cfg_crc32),
       .cfg_timeout  (cfg_timeout),
       .fetch_addr   (fetch_addr),
       .instr        (instr),

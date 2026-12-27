@@ -21,6 +21,7 @@ Timing, as in the RTL:
 from . import host, isa
 from .emu import Emu
 from .isa import Program
+from .manchester import Decoder
 
 
 class Chip:
@@ -35,6 +36,9 @@ class Chip:
         self.div = [0] * engines  # clocks into the current tick
         self.ui_in = 0
         self.uio_in = 0
+        self.rxd_half: int | None = None  # ui[3] half a clock earlier, for the decoder; None: as ui_in has it
+        self.link = 0
+        self.decoder = Decoder()
         self.clocks = 0
         for engine in range(engines):
             self._configure(engine)
@@ -68,7 +72,10 @@ class Chip:
     def levels(self) -> int:
         """The 16 input levels as every engine reads them: ui, then uio as the chip drives it."""
         oe = self.uio_oe
-        return ((((self.uio_out & oe) | (self.uio_in & ~oe)) & 0xFF) << 8) | (self.ui_in & 0xFF)
+        ui = self.ui_in & 0xFF
+        if self.decoder.on:  # what it found takes the place of ui[2:0]
+            ui = (ui & ~7) | self.decoder.outputs
+        return ((((self.uio_out & oe) | (self.uio_in & ~oe)) & 0xFF) << 8) | ui
 
     # --- clock -----------------------------------------------------------
 
@@ -97,6 +104,8 @@ class Chip:
                 ticked.add(i)
             else:
                 self.div[i] += 1
+        rxd = (self.ui_in >> Decoder.INPUT) & 1
+        self.decoder.clock(rxd if self.rxd_half is None else self.rxd_half, rxd)
         self.clocks += 1
 
         if op is None:
@@ -172,9 +181,17 @@ class Chip:
             return sum(owner << (2 * i) for i, owner in enumerate(self.owners[4:]))
         if reg == host.REG_PROG_ADDR:
             return self.prog_addr
+        if reg == host.REG_LINK:
+            return self.link
+        if reg == host.REG_DECODE:
+            return int(self.decoder.on)
         if reg == host.REG_ID:
             return host.ID
         return 0
+
+    def room(self, engine: int) -> bool:
+        """The wide link's handshake in a write: the TX FIFO has room."""
+        return len(self.engines[engine].tx_fifo) < self.engines[engine].fifo_depth
 
     def _write(self, engine: int, reg: int, byte: int) -> None:
         """A register write, other than to FIFO and FLAGS (see clock())."""
@@ -210,6 +227,10 @@ class Chip:
             first = 0 if reg == host.REG_BLOCKS_LO else 4
             for i in range(4):
                 self.owners[first + i] = ((byte >> (2 * i)) & 3) % len(self.engines)
+        elif reg == host.REG_LINK:
+            self.link = byte & host.LINK_WIDE
+        elif reg == host.REG_DECODE:
+            self.decoder.on = bool(byte & 1)
         elif reg == host.REG_PROG_ADDR:
             self.prog_addr = byte
         elif reg == host.REG_PROG_DATA:
@@ -224,6 +245,7 @@ class Chip:
     def _configure(self, engine: int) -> None:
         """Hand an engine's setting registers to its emulator."""
         regs, e = self.regs[engine], self.engines[engine]
+        crc32 = bool(regs["pincfg"] & host.PINCFG_CRC32)
         e.prog = Program(
             [],
             clkdiv=regs["clkdiv"] + 1,
@@ -233,8 +255,8 @@ class Chip:
             escape_pin=regs["esc_pin"],
             escape_addr=regs["esc_addr"],
             timeout=regs["timeout"] or isa.MAX_TIMEOUT,
-            crc_poly=regs["crc_poly_l"] | (regs["crc_poly_h"] << 8),
-            crc_check=regs["crc_check_l"] | (regs["crc_check_h"] << 8),
+            crc_poly=isa.CRC32_POLY if crc32 else regs["crc_poly_l"] | (regs["crc_poly_h"] << 8),
+            crc_check=isa.CRC32_CHECK if crc32 else regs["crc_check_l"] | (regs["crc_check_h"] << 8),
         )
         e.start, e.last = regs["start"], regs["last"]
 
@@ -290,4 +312,4 @@ SETTINGS = {
     "timeout": host.REG_TIMEOUT,
 }
 SETTINGS_ALL = ["clkdiv", *SETTINGS]
-SETTING_MASKS = {"pincfg": 0x1F, "esc_pin": 0x0F}
+SETTING_MASKS = {"pincfg": 0x3F, "esc_pin": 0x0F}

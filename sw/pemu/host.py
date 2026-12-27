@@ -22,7 +22,8 @@ Registers 0-15 belong to the engine named in the command byte:
      2  FLAGS      bits 3:0 = the program's flags; writing 1 to a bit clears it
      3  CLKDIV_L   clocks per tick, minus one
      4  CLKDIV_H
-     5  PINCFG     bit 4 = shift MSB first, bits 3:0 = side pin
+     5  PINCFG     bit 5 = the CRC is CRC-32 (CRC_POLY and CRC_CHECK are then ignored),
+                   bit 4 = shift MSB first, bits 3:0 = side pin
      6  OPENDRAIN  bit n = uio[n] is open drain
      7  ESC_PIN    bits 3:0 = escape pin
      8  ESC_ADDR   escape address
@@ -43,6 +44,8 @@ Registers 16-31 belong to the chip; the engine bits are ignored:
     19  BLOCKS_HI  owners of blocks 4-7
     20  PROG_ADDR  where the next PROG_DATA word goes
     21  PROG_DATA  write only: instructions, high byte then low byte
+    22  LINK       bit 0 = wide: from the next transaction on, data bytes go four bits at a time
+    23  DECODE     bit 0 = the Manchester decoder on ui[3] is on (see pemu.manchester)
     31  ID         read only: 0x53
 
 An engine's settings (CLKDIV_L to TIMEOUT) can only be written while it is
@@ -50,6 +53,15 @@ halted, and a PROG_DATA word only goes in if the engine that owns its block is
 halted. A write to a full TX FIFO is dropped; a read from an empty RX FIFO
 returns 0. Taking a block from a running engine is not checked: Layout below
 keeps track of which blocks are in use.
+
+The wide link (LINK bit 0) is for protocols faster than one line can feed. The
+command byte still goes one bit at a time, and then every SCK carries four bits
+of a data byte, high half first: into the chip on ui[7], ui[2], ui[1], ui[0],
+out of it on uo[7:4]. uo[3] is the handshake for FIFO, valid from the last SCK
+edge of one byte to the first of the next: in a read, the byte about to be
+clocked out is real (0 = the FIFO was empty and nothing is taken); in a write,
+there is room for one more byte. So a host can hold a transaction open and
+stream, instead of asking STATUS. Programs must leave uo[3:6] alone meanwhile.
 
 Typical use:
     layout = Layout()
@@ -64,7 +76,7 @@ Typical use:
 
 from dataclasses import dataclass
 
-from .isa import BLOCK_SIZE, NUM_BLOCKS, NUM_ENGINES, PROG_SIZE, Program, relocate
+from .isa import BLOCK_SIZE, CRC32_POLY, NUM_BLOCKS, NUM_ENGINES, PROG_SIZE, Program, relocate
 
 (
     REG_STATUS,
@@ -84,7 +96,7 @@ from .isa import BLOCK_SIZE, NUM_BLOCKS, NUM_ENGINES, PROG_SIZE, Program, reloca
     REG_CRC_CHECK_H,
     REG_TIMEOUT,
 ) = range(16)
-REG_CTRL, REG_CLEAR, REG_BLOCKS_LO, REG_BLOCKS_HI, REG_PROG_ADDR, REG_PROG_DATA = range(16, 22)
+REG_CTRL, REG_CLEAR, REG_BLOCKS_LO, REG_BLOCKS_HI, REG_PROG_ADDR, REG_PROG_DATA, REG_LINK, REG_DECODE = range(16, 24)
 REG_ID = 31
 ENGINE_REGS = 16  # registers below this belong to an engine
 
@@ -93,6 +105,8 @@ ENGINE_SHIFT = 5
 ID = 0x53
 
 FIFO_DEPTH = 4
+LINK_WIDE = 0x01
+PINCFG_CRC32 = 0x20
 
 
 def stays_put(reg: int) -> bool:
@@ -165,19 +179,21 @@ def parse_summary(byte: int) -> Summary:
 def settings(prog: Program) -> list[int]:
     """The setting registers for a program, from REG_CLKDIV_L to REG_TIMEOUT."""
     div = prog.clkdiv - 1
+    crc32 = prog.crc_poly == CRC32_POLY
+    poly, check = (0, 0) if crc32 else (prog.crc_poly, prog.crc_check)
     return [
         div & 0xFF,
         div >> 8,
-        (int(prog.msb_first) << 4) | (prog.side_pin or 0),
+        (PINCFG_CRC32 if crc32 else 0) | (int(prog.msb_first) << 4) | (prog.side_pin or 0),
         prog.opendrain,
         prog.escape_pin or 0,
         prog.escape_addr,
         prog.origin,
         prog.last,
-        prog.crc_poly & 0xFF,
-        prog.crc_poly >> 8,
-        prog.crc_check & 0xFF,
-        prog.crc_check >> 8,
+        poly & 0xFF,
+        poly >> 8,
+        check & 0xFF,
+        check >> 8,
         prog.timeout & 0xFF,
     ]
 

@@ -12,6 +12,11 @@
  *   uo[0..6]   program outputs 0-6  (output 7 is the host's MISO)
  *   uio[0..7]  program inputs and outputs 8-15
  *
+ * With the wide link on (sw/pemu/host.py), ui[2:0] and uo[6:4] carry three more
+ * bits of the host's data each way, and uo[3] its handshake. With the
+ * Manchester decoder on (sw/pemu/manchester.py), it listens to ui[3], and
+ * programs read what it finds in place of ui[2:0].
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -39,6 +44,15 @@ module tt_um_hem810_protocol_emulator (
     uio_sync <= uio_meta;
   end
 
+  // The Manchester decoder samples its line on both edges of the clock. This is
+  // the sample half a clock before the one in ui_sync[3].
+  reg rxd_fall, rxd_meta, rxd_sync;
+  always @(negedge clk) rxd_fall <= ui_in[3];
+  always @(posedge clk) begin
+    rxd_meta <= rxd_fall;
+    rxd_sync <= rxd_meta;
+  end
+
   wire       bus_sel;
   wire [1:0] bus_engine;
   wire [4:0] bus_reg;
@@ -47,6 +61,10 @@ module tt_um_hem810_protocol_emulator (
   wire       bus_rd;
   wire [7:0] bus_rdata;
   wire       bus_rvalid;
+  wire       bus_room;
+  wire       link_wide;
+  wire [2:0] host_lanes;
+  wire       host_handshake;
   wire [7:0] summary;
 
   wire       host_miso;
@@ -59,6 +77,10 @@ module tt_um_hem810_protocol_emulator (
       .spi_sck   (ui_sync[6]),
       .spi_mosi  (ui_sync[7]),
       .spi_miso  (host_miso),
+      .wide         (link_wide),
+      .spi_in_lanes (ui_sync[2:0]),
+      .spi_out_lanes(host_lanes),
+      .spi_handshake(host_handshake),
       .bus_sel   (bus_sel),
       .bus_engine(bus_engine),
       .bus_reg   (bus_reg),
@@ -67,6 +89,7 @@ module tt_um_hem810_protocol_emulator (
       .bus_rd    (bus_rd),
       .bus_rdata (bus_rdata),
       .bus_rvalid(bus_rvalid),
+      .bus_room  (bus_room),
       .summary   (summary)
   );
 
@@ -81,15 +104,18 @@ module tt_um_hem810_protocol_emulator (
       .bus_rd    (bus_rd),
       .bus_rdata (bus_rdata),
       .bus_rvalid(bus_rvalid),
+      .bus_room  (bus_room),
+      .link_wide (link_wide),
       .summary   (summary),
       .ui_in     (ui_sync),
       .uio_in    (uio_sync),
+      .rxd_half  (rxd_sync),
       .uo_out    (cluster_uo),
       .uio_out   (uio_out),
       .uio_oe    (uio_oe)
   );
 
-  assign uo_out = {host_miso, cluster_uo[6:0]};
+  assign uo_out = {host_miso, link_wide ? {host_lanes, host_handshake} : cluster_uo[6:3], cluster_uo[2:0]};
 
   wire _unused = &{ena, cluster_uo[7], 1'b0};
 

@@ -123,6 +123,8 @@ CRC
     bit-reversed (CAN CRC15: 0x4CD1), the register then holding it reversed.
     After a packet and its CRC have gone in, `jmp crcok` compares the register
     with the check value: for USB CRC16 from all ones, 0xB001.
+    The register has 16 bits for a polynomial of the host's choice, and 32 for
+    one fixed one, CRC-32 (0xEDB88320, check value 0xDEBB20E3), as Ethernet uses.
 
     Reserved encodings must not be used. The emulator rejects them.
 """
@@ -144,6 +146,7 @@ OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_PIN, OP_SET, OP_MISC, OP_WATCH = range(8)
 MISC_PULL, MISC_PUSH, MISC_MOV, MISC_PEEK, MISC_FLAG, MISC_CRC = range(6)
 IN_TIMEOUT = 0x10  # IN argument bit: the timed-out bit, not a pin
 CRC_ONES = 0x01  # CRC argument bit
+CRC32_POLY, CRC32_CHECK = 0xEDB88320, 0xDEBB20E3  # the one 32-bit CRC
 MAX_TIMEOUT = 256
 
 CONDS = ["always", "xz", "xdec", "yz", "ydec", "osr", "xney", "empty", "timeout", "crcok"]
@@ -227,9 +230,9 @@ def relocate(prog: Program, origin: int) -> Program:
 def crc_ones(poly: int) -> int:
     """All ones, as wide as the polynomial: every bit up to its highest set bit."""
     mask = poly
-    for shift in (1, 2, 4, 8):
+    for shift in (1, 2, 4, 8, 16):
         mask |= mask >> shift
-    return mask & 0xFFFF
+    return mask
 
 
 def crc_step(crc: int, poly: int, bit: int) -> int:

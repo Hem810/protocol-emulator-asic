@@ -28,6 +28,7 @@ module pemu_engine #(
     input  wire [ADDR_W-1:0] cfg_last,       // address of the last instruction
     input  wire [      15:0] cfg_crc_poly,   // CRC polynomial, reflected and right-aligned
     input  wire [      15:0] cfg_crc_check,  // what `jmp crcok` compares the CRC with
+    input  wire              cfg_crc32,      // the CRC is CRC-32; the two above are ignored
     input  wire [       7:0] cfg_timeout,    // ticks a WATCH waits (0 = 256)
 
     // Program memory with a synchronous read: instr is the word that was at
@@ -64,7 +65,8 @@ module pemu_engine #(
   reg [       7:0] x, y, isr, osr;
   reg [       2:0] delay;  // extra ticks left before the next instruction
   reg [      15:0] div;    // clocks into the current tick
-  reg [      15:0] crc;
+  reg [      31:0] crc;    // the upper half is only used by CRC-32
+  reg              crc_ok;       // crc is at its check value; kept beside it to spare the fetch path
   reg              timed_out;    // the last WATCH gave up
   reg              watching;     // a WATCH is under way
   reg              watch_level;  // its pin's level on its first tick
@@ -111,7 +113,9 @@ module pemu_engine #(
 
   // ---- CRC: every IN bit goes in, LSB-first style ------------------------
 
-  wire [15:0] crc_next = {1'b0, crc[15:1]} ^ ((crc[0] ^ in_src) ? cfg_crc_poly : 16'd0);
+  wire [31:0] crc_poly = cfg_crc32 ? 32'hEDB88320 : {16'd0, cfg_crc_poly};
+  wire [31:0] crc_check = cfg_crc32 ? 32'hDEBB20E3 : {16'd0, cfg_crc_check};
+  wire [31:0] crc_next = {1'b0, crc[31:1]} ^ ((crc[0] ^ in_src) ? crc_poly : 32'd0);
   wire [15:0] crc_ones = cfg_crc_poly | (cfg_crc_poly >> 1) | (cfg_crc_poly >> 2) | (cfg_crc_poly >> 3) |
                          (cfg_crc_poly >> 4) | (cfg_crc_poly >> 5) | (cfg_crc_poly >> 6) | (cfg_crc_poly >> 7) |
                          (cfg_crc_poly >> 8) | (cfg_crc_poly >> 9) | (cfg_crc_poly >> 10) | (cfg_crc_poly >> 11) |
@@ -133,7 +137,7 @@ module pemu_engine #(
         4'd6:    taken = (x != y);
         4'd7:    taken = !tx_valid;
         4'd8:    taken = timed_out;
-        4'd9:    taken = (crc == cfg_crc_check);
+        4'd9:    taken = crc_ok;
         default: taken = 1'b0;  // reserved
       endcase
   end
@@ -152,6 +156,11 @@ module pemu_engine #(
 
   wire stall = (waiting && !escape) || ((is_pull || is_peek) && !tx_valid) || (is_push && !rx_ready) || watch_wait;
   wire done = exec && !stall;  // the instruction completes this clock
+
+  wire        crc_write = done && ((op == OP_IN) || is_crc);
+  wire [31:0] crc_new = !is_crc ? crc_next :
+                        !arg[0] ? 32'd0 :
+                        cfg_crc32 ? 32'hFFFFFFFF : {16'd0, crc_ones};
 
   wire [ADDR_W-1:0] pc_inc = (pc == cfg_last) ? cfg_start : pc + 1'b1;
   wire [ADDR_W-1:0] pc_next = !done ? pc :
@@ -248,7 +257,8 @@ module pemu_engine #(
       osr     <= 8'd0;
       delay   <= 3'd0;
       div     <= 16'd0;
-      crc     <= 16'd0;
+      crc     <= 32'd0;
+      crc_ok  <= (crc_check == 32'd0);
       timed_out   <= 1'b0;
       watching    <= 1'b0;
       watch_level <= 1'b0;
@@ -269,6 +279,11 @@ module pemu_engine #(
         if (!watching) watch_level <= in_bit;
       end
 
+      if (crc_write) begin
+        crc    <= crc_new;
+        crc_ok <= (crc_new == crc_check);
+      end
+
       if (done) begin
         delay <= (is_jmp || escape) ? 3'd0 : dly;
         case (op)
@@ -278,10 +293,7 @@ module pemu_engine #(
             if (cond == 5'd4) y <= y - 8'd1;
             if (cond == 5'd5) osr <= osr_shifted;
           end
-          OP_IN: begin
-            isr <= isr_shifted;
-            crc <= crc_next;
-          end
+          OP_IN: isr <= isr_shifted;
           OP_WATCH: begin
             watching  <= 1'b0;
             watch_cnt <= 8'd0;
@@ -294,7 +306,6 @@ module pemu_engine #(
           end
           OP_MISC: begin
             if (is_pull || is_peek) osr <= tx_data;
-            if (is_crc) crc <= arg[0] ? crc_ones : 16'd0;
             if (is_mov) begin
               case (arg[3:2])
                 2'd0:    x <= mov_src;

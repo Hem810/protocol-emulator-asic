@@ -11,6 +11,12 @@
  *             take a stream of bytes.
  * While the command byte is clocked in, the cluster's SUMMARY is clocked out.
  *
+ * Wide link: if `wide` is high when CS falls, each SCK of the data bytes
+ * carries four bits, the high half of a byte first, on spi_in_lanes with MOSI
+ * as their top bit, and on spi_lanes with MISO as their top bit. The
+ * handshake is for FIFO: in a read, the byte being clocked out is real; in a
+ * write, there is room for another.
+ *
  * Everything runs on clk: SCK is sampled, so each SCK phase must last at
  * least four clk periods (SCK no faster than clk/8).
  *
@@ -29,6 +35,12 @@ module pemu_host (
     input  wire       spi_mosi,
     output wire       spi_miso,
 
+    // The wide link
+    input  wire       wide,
+    input  wire [2:0] spi_in_lanes,   // bits 2:0 (or 6:4) of a byte; MOSI is bit 3 (or 7)
+    output wire [2:0] spi_out_lanes,
+    output wire       spi_handshake,
+
     // To the cluster
     output wire       bus_sel,
     output reg  [1:0] bus_engine,
@@ -38,6 +50,7 @@ module pemu_host (
     output wire       bus_rd,
     input  wire [7:0] bus_rdata,
     input  wire       bus_rvalid,
+    input  wire       bus_room,
     input  wire [7:0] summary
 );
 
@@ -69,12 +82,16 @@ module pemu_host (
   reg       have_cmd;  // the command byte has arrived
   reg       is_read;
   reg       rd_valid;  // the byte being clocked out came from a FIFO
+  reg       wide_q;    // this transaction's data bytes go four bits at a time
 
-  wire [7:0] byte_in   = {sh_in, spi_mosi};
-  wire       byte_done = sck_rise && (bit_cnt == 3'd7);
+  wire       by_four   = wide_q && have_cmd;
+  wire [7:0] byte_in   = by_four ? {sh_in[3:0], spi_mosi, spi_in_lanes} : {sh_in, spi_mosi};
+  wire       byte_done = sck_rise && (by_four ? bit_cnt[2] : bit_cnt == 3'd7);
   wire       data_done = byte_done && have_cmd && rst_n;  // no register access in reset
 
   assign spi_miso  = sh_out[7];
+  assign spi_out_lanes = sh_out[6:4];
+  assign spi_handshake = is_read ? rd_valid : bus_room;
   assign bus_sel   = selected;
   assign bus_wr    = data_done && !is_read;
   assign bus_wdata = byte_in;
@@ -92,17 +109,19 @@ module pemu_host (
       bus_engine <= 2'd0;
       bus_reg    <= 5'd0;
       rd_valid   <= 1'b0;
+      wide_q     <= 1'b0;
     end else if (!selected) begin
       bit_cnt  <= 3'd0;
       have_cmd <= 1'b0;
       is_read  <= 1'b0;
       rd_valid <= 1'b0;
+      wide_q   <= wide;
     end else begin
       if (xfer_start) sh_out <= summary;
 
       if (sck_rise) begin
         sh_in   <= byte_in[6:0];
-        bit_cnt <= bit_cnt + 3'd1;
+        bit_cnt <= bit_cnt + (by_four ? 3'd4 : 3'd1);
       end
 
       if (sck_fall) begin
@@ -111,7 +130,7 @@ module pemu_host (
           sh_out   <= is_read ? bus_rdata : 8'h00;
           rd_valid <= is_read && bus_rvalid;
         end else begin
-          sh_out <= {sh_out[6:0], 1'b0};
+          sh_out <= by_four ? {sh_out[3:0], 4'd0} : {sh_out[6:0], 1'b0};
         end
       end
 
@@ -147,8 +166,10 @@ module pemu_host (
   wire       f_sel = !spi_cs_n;
   wire       f_rise = f_sel && !f_cs_q && spi_sck && !f_sck_q;
   wire       f_fall = f_sel && !f_cs_q && !spi_sck && f_sck_q;
-  wire       f_end = f_rise && f_bit == 3'd7;  // the last bit of a byte
-  wire [7:0] f_byte = {f_last, spi_mosi};
+  reg        f_wide;                              // the wide link was asked for when CS fell
+  wire       f_four = f_wide && f_cmd_in;
+  wire       f_end = f_rise && f_bit == (f_four ? 3'd4 : 3'd7);  // the last bits of a byte
+  wire [7:0] f_byte = f_four ? {f_last[3:0], spi_mosi, spi_in_lanes} : {f_last, spi_mosi};
   wire       f_read = f_cmd_in && f_cmd[7];
 
   initial assume (!rst_n);
@@ -163,10 +184,12 @@ module pemu_host (
       f_bit    <= 3'd0;
       f_cmd_in <= 1'b0;
       f_valid  <= 1'b0;
+      f_wide   <= 1'b0;
     end else begin
       f_cs_q  <= spi_cs_n;
       f_sck_q <= spi_sck;
       if (!f_sel) begin
+        f_wide   <= wide;
         f_bit    <= 3'd0;
         f_cmd_in <= 1'b0;
         f_valid  <= 1'b0;
@@ -174,7 +197,7 @@ module pemu_host (
         if (f_cs_q) f_out <= summary;  // CS has just fallen
         if (f_rise) begin
           f_last <= f_byte[6:0];
-          f_bit  <= f_bit + 3'd1;
+          f_bit  <= f_bit + (f_four ? 3'd4 : 3'd1);
           if (f_end && !f_cmd_in) begin
             f_cmd_in <= 1'b1;
             f_cmd    <= f_byte;
@@ -191,7 +214,9 @@ module pemu_host (
     end
   end
 
-  wire [2:0] f_shifted = f_sck_q ? f_bit - 3'd1 : f_bit;  // MISO shifts on falling edges
+  reg  f_four_q;  // whether the latest rising edge took four bits
+  always @(posedge clk) if (f_rise) f_four_q <= f_four;
+  wire [2:0] f_shifted = f_sck_q ? f_bit - (f_four_q ? 3'd4 : 3'd1) : f_bit;  // MISO shifts on falling edges
   always @(*) begin
     if (f_past_valid) begin
       // What the rest of the chip sees
@@ -201,10 +226,14 @@ module pemu_host (
       if (bus_wr) assert (bus_wdata == f_byte);
       if (f_cmd_in) assert (bus_engine == f_cmd[6:5] && bus_reg == f_reg);
       if (f_rise) assert (spi_miso == f_out[3'd7-f_bit]);
+      if (f_rise && f_four) assert ({spi_miso, spi_out_lanes} == (f_bit == 3'd0 ? f_out[7:4] : f_out[3:0]));
+      if (f_cmd_in) assert (spi_handshake == (f_read ? f_valid : bus_room));
       // How the state relates to the reference's (needed for the proof)
       assert (cs_n_q == f_cs_q && sck_q == f_sck_q);
       assert (bit_cnt == f_bit && have_cmd == f_cmd_in && is_read == f_read && rd_valid == f_valid);
-      assert (sh_in == f_last);
+      assert (sh_in == f_last && wide_q == f_wide);
+      if (f_four) assert (f_bit[1:0] == 2'd0);
+      if (!cs_n_q && sck_q) assert (f_four_q ? f_four : (!f_four || f_bit == 3'd0));
       if (!cs_n_q) assert (sh_out == f_out << f_shifted);
     end
   end

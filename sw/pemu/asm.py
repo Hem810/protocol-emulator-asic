@@ -138,7 +138,9 @@ def _directive(text: str, defines: dict, settings: dict, overrides: dict) -> Non
             raise AsmError(f".timeout must be 1-{isa.MAX_TIMEOUT}")
     elif name == ".crc":
         poly, check = (_num(op, defines) for op in _operands(name, ops, 2))
-        if not (0 < poly <= 0xFFFF and 0 <= check <= 0xFFFF):
+        if (poly, check) == (isa.CRC32_POLY, isa.CRC32_CHECK):
+            pass  # CRC-32: the one polynomial of 32 bits the chip has
+        elif not (0 < poly <= 0xFFFF and 0 <= check <= 0xFFFF):
             raise AsmError(".crc takes a 16-bit polynomial (not 0) and a 16-bit check value")
         if check & ~isa.crc_ones(poly):
             raise AsmError(f".crc check value {check:#x} is wider than the polynomial: `jmp crcok` could never jump")

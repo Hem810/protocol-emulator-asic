@@ -6,12 +6,14 @@ it and exchanges FIFO bytes. Device models are attached to the program's pins.
 Only the chip's ports are used, so the same tests run on the gate-level netlist.
 """
 
+import random
 import sys
 from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, Timer
+from cocotb.utils import get_sim_time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sw"), str(ROOT / "sw" / "tests")]
@@ -20,6 +22,8 @@ import test_i2c_target as i2c_link  # noqa: E402
 from bus_models import (  # noqa: E402
     CanNode,
     DaliGear,
+    EthernetListener,
+    EthernetTalker,
     I2cTarget,
     OneWireBus,
     OneWireDevice,
@@ -36,7 +40,7 @@ from bus_models import (  # noqa: E402
     spi_controller_steps,
     uio_drive,
 )
-from pemu import can, dali, onewire, swd, usb, usb_dev  # noqa: E402
+from pemu import can, dali, eth, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -46,6 +50,7 @@ from test_spi import mode_defines as spi_controller_mode  # noqa: E402
 
 CS_N, SCK, MOSI = 5, 6, 7  # ui_in bits of the host SPI
 MISO = 7  # uo_out bit of the host SPI
+HANDSHAKE = 3  # uo_out bit of the wide link
 UART_TX = 4  # uo_out bit, as in uart_tx.s
 UART_RX = 3  # ui_in bit, as in uart_rx.s
 
@@ -69,9 +74,9 @@ class Chip:
         self.ui = (self.ui & ~(1 << bit)) | (value << bit)
         self.dut.ui_in.value = self.ui
 
-    async def reset(self) -> None:
+    async def reset(self, clock_ns: int = 20) -> None:
         dut = self.dut
-        cocotb.start_soon(Clock(dut.clk, 20, unit="ns").start())  # 50 MHz
+        cocotb.start_soon(Clock(dut.clk, clock_ns, unit="ns").start())  # 50 MHz, unless told otherwise
         dut.ena.value = 1
         dut.ui_in.value = self.ui
         dut.uio_in.value = 0
@@ -110,6 +115,54 @@ class Chip:
         self._ui(CS_N, 1)
         await Timer(2 * half, unit="ns")
         return bytes(reply)
+
+    # --- the wide link: four bits of a data byte per SCK
+
+    async def open(self, command: int) -> None:
+        """Start a transaction: CS falls and the command byte goes in, one bit at a time."""
+        self._ui(CS_N, 0)
+        await Timer(self.half_ns, unit="ns")
+        for bit in range(7, -1, -1):
+            self._ui(MOSI, (command >> bit) & 1)
+            await Timer(self.half_ns, unit="ns")
+            self._ui(SCK, 1)
+            await Timer(self.half_ns, unit="ns")
+            self._ui(SCK, 0)
+
+    async def close(self) -> None:
+        await Timer(self.half_ns, unit="ns")
+        self._ui(CS_N, 1)
+        await Timer(2 * self.half_ns, unit="ns")
+
+    async def wide(self, byte: int = 0, wait: bool = False) -> tuple[int, int]:
+        """One data byte each way; returns what came back and the handshake that came with it.
+
+        With `wait`, SCK stays low until the handshake says that there is room for the byte.
+        """
+        got = ready = 0
+        for shift in (4, 0):
+            nibble = (byte >> shift) & 0xF
+            self.ui = (self.ui & ~0x87) | ((nibble & 8) << (MOSI - 3)) | (nibble & 7)
+            self.dut.ui_in.value = self.ui
+            await Timer(self.half_ns, unit="ns")
+            out = int(self.dut.uo_out.value)
+            if shift:
+                while wait and not (out >> HANDSHAKE) & 1:
+                    await Timer(50, unit="ns")
+                    out = int(self.dut.uo_out.value)
+                ready = (out >> HANDSHAKE) & 1
+            got |= (out >> 4) << shift
+            self._ui(SCK, 1)
+            await Timer(self.half_ns, unit="ns")
+            self._ui(SCK, 0)
+        return got, ready
+
+    async def wide_transfer(self, data: bytes) -> list[tuple[int, int]]:
+        """A transaction on the wide link; `data` is the command and the data bytes."""
+        await self.open(data[0])
+        got = [await self.wide(byte) for byte in data[1:]]
+        await self.close()
+        return got
 
     async def status(self, engine: int = 0) -> host.Status:
         return host.parse_status((await self.transfer(host.read(host.REG_STATUS, 1, engine)))[1])
@@ -324,6 +377,48 @@ async def test_link(dut, half_ns):
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
+@cocotb.parametrize(half_ns=[80, 90, 170])
+async def test_wide_link(dut, half_ns):
+    chip = Chip(dut, half_ns)
+    await chip.reset()
+    await chip.start(assemble(ECHO), engine=2)
+    # The write that turns it on still has its data one bit at a time; what follows has not.
+    await chip.transfer(host.write(host.REG_LINK, [host.LINK_WIDE] * 2))
+    assert await chip.wide_transfer(host.read(host.REG_ID, 2)) == [(host.ID, 0)] * 2
+    assert await chip.wide_transfer(host.read(host.REG_LINK, 1)) == [(1, 0)]
+
+    # Several registers in a row, and the byte's two halves in the right order
+    settings = [0xA1, 0x92, 0x35, 0x5A, 0x06, 0xC7]
+    await chip.wide_transfer(host.write(host.REG_CLKDIV_L, settings, engine=1))
+    assert [byte for byte, _ in await chip.wide_transfer(host.read(host.REG_CLKDIV_L, 6, engine=1))] == settings
+
+    # Reading FIFO: the handshake says which bytes are real.
+    data = bytes([0x0F, 0xE1, 0x5A])
+    await chip.wide_transfer(host.write(host.REG_FIFO, data, engine=2))
+    await ClockCycles(dut.clk, 40)
+    assert await chip.wide_transfer(host.read(host.REG_FIFO, 5, engine=2)) == [(b, 1) for b in data] + [(0, 0)] * 2
+
+    # Writing FIFO: it says whether there is room; engine 1 is halted and takes four.
+    sent = await chip.wide_transfer(host.write(host.REG_FIFO, bytes(range(1, 7)), engine=1))
+    assert [ready for _, ready in sent] == [1, 1, 1, 1, 0, 0]
+
+    # Cut short after half a byte: nothing is written, and the next transaction is whole.
+    await chip.open(host.write(host.REG_CLKDIV_L, [], engine=1)[0])
+    chip.ui |= 0x87
+    dut.ui_in.value = chip.ui
+    await Timer(half_ns, unit="ns")
+    chip._ui(SCK, 1)
+    await Timer(half_ns, unit="ns")
+    chip._ui(SCK, 0)
+    await chip.close()
+    assert (await chip.wide_transfer(host.read(host.REG_CLKDIV_L, 1, engine=1)))[0][0] == 0xA1
+
+    # And off again
+    await chip.wide_transfer(host.write(host.REG_LINK, [0]))
+    assert await chip.transfer(host.read(host.REG_ID, 1)) == bytes([0b0000, host.ID])
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
 async def test_settings(dut):
     chip = Chip(dut)
     await chip.reset()
@@ -343,8 +438,8 @@ async def test_settings(dut):
     await chip.run(2)
     await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x05, 0xA4, 0x06, 0x07, 0x08, 0x09, 1, 2, 3, 4, 5], engine=2))
     assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 13, engine=2))) == [0x00] + expected
-    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0x35], engine=3))
-    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 3, engine=3))) == [0x00, 0xA1, 0xA2, 0x15]
+    await chip.transfer(host.write(host.REG_CLKDIV_L, [0xA1, 0xA2, 0xF5], engine=3))
+    assert list(await chip.transfer(host.read(host.REG_CLKDIV_L, 3, engine=3))) == [0x00, 0xA1, 0xA2, 0x35]
     # CTRL holds the run bits; blocks 1 and 2 belong to engine 2, the rest to engine 0.
     assert list(await chip.transfer(host.read(host.REG_CTRL, 4))) == [0x00, 0b0100, 0, 0b00_10_10_00, 0]
     # STATUS, then FIFO, which stays put.
@@ -1018,3 +1113,108 @@ async def test_load_a_program_while_another_engine_runs(dut):
     await chip.exchange(b"OK", 0, engine=0)
     assert await chip.exchange(b"\x02\x03", 2, engine=1) == b"\x02\x03", "engine 1 never stopped"
     assert await receiver == b"OK"
+
+
+# --- Ethernet, at 40 MHz and on the wide link -------------------------------------
+
+ETH_TX, ETH_RX = 1, 2  # engines
+RXD = 3  # ui_in bit
+TXD, TXEN = 0, 1  # uo_out bits
+
+
+async def attach_ethernet(chip: Chip, talker: EthernetTalker, listener: EthernetListener) -> None:
+    """The two pairs: the talker's edges at their own times, and a sample of the line driver per clock."""
+
+    async def talk() -> None:
+        done = 0
+        while True:
+            if done == len(talker.edges):
+                await Timer(50, unit="ns")
+                continue
+            time, level = talker.edges[done]
+            wait = round(time * 1000) - get_sim_time("ps")
+            if wait > 0:
+                await Timer(int(wait), unit="ps")
+            chip._ui(RXD, level)
+            done += 1
+
+    cocotb.start_soon(talk())
+    listener.time = get_sim_time("ns")
+    while True:
+        await FallingEdge(chip.dut.clk)
+        out = int(chip.dut.uo_out.value)
+        listener.step((out >> TXD) & 1, (out >> TXEN) & 1)
+
+
+async def ethernet_receive(chip: Chip) -> tuple[bytes, int]:
+    """One frame and its flag: the host reads all the time, and takes a pause after some bytes for the end."""
+    data, quiet = bytearray(), 0
+    await chip.open(host.read(host.REG_FIFO, 0, ETH_RX)[0])
+    while not data or quiet < 4:
+        byte, real = await chip.wide()
+        if real:
+            data.append(byte)
+        quiet = 0 if real else quiet + 1
+    await chip.close()
+    [(flags, _)] = await chip.wide_transfer(host.read(host.REG_FLAGS, 1, ETH_RX))
+    await chip.wide_transfer(host.write(host.REG_FLAGS, [flags], ETH_RX))
+    return bytes(data), flags
+
+
+async def ethernet_send(chip: Chip, frame: bytes) -> int:
+    """Send a frame in one transaction, a byte whenever there is room; returns the flag."""
+    await chip.open(host.write(host.REG_FIFO, [], ETH_TX)[0])
+    for byte in eth.to_send(frame):
+        await chip.wide(byte, wait=True)
+    await chip.close()
+    while True:
+        [(flags, _)] = await chip.wide_transfer(host.read(host.REG_FLAGS, 1, ETH_TX))
+        if flags:
+            await chip.wide_transfer(host.write(host.REG_FLAGS, [flags], ETH_TX))
+            return flags
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+@cocotb.parametrize(size=[64, 1518])
+async def test_ethernet(dut, size):
+    """10BASE-T both ways: frames in, one damaged, with jitter and a clock 200 ppm off; frames out; a collision."""
+    rng = random.Random(size)
+    chip = Chip(dut, half_ns=100)  # SCK at 5 MHz, an eighth of the clock
+    await chip.reset(clock_ns=25)
+    await chip.load(firmware("eth_tx.s"), ETH_TX)
+    await chip.load(firmware("eth_rx.s"), ETH_RX)
+    await chip.transfer(host.write(host.REG_DECODE, [1]))
+    await chip.transfer(host.write(host.REG_LINK, [host.LINK_WIDE]))
+    await chip.wide_transfer(host.write(host.REG_CTRL, host.ctrl(start=[ETH_TX, ETH_RX])))
+    talker = EthernetTalker(ppm=200, jitter=13.5, rng=rng)
+    listener = EthernetListener(25)
+    cocotb.start_soon(attach_ethernet(chip, talker, listener))
+    one, two = b"\x02\0\0\0\0\x01", b"\x02\0\0\0\0\x02"
+
+    def frame(size: int) -> bytes:
+        return eth.build(one, two, 0x0800, rng.randbytes(size - 18))
+
+    # Three frames in, as close together as the standard allows
+    frames = [frame(size), bytearray(frame(64)), frame(65)]
+    frames[1][20] ^= 0x04
+    time = get_sim_time("ns") + 3_000
+    for data in frames:
+        time = talker.send(eth.PREAMBLE + data, at=time) + 9_300
+    for data, flag in zip(frames, (eth.RX_GOOD, eth.RX_BAD, eth.RX_GOOD)):
+        assert await ethernet_receive(chip) == (bytes(data), flag)
+
+    # Two frames out
+    mine = [frame(size), frame(64)]
+    for data in mine:
+        assert await ethernet_send(chip, data) == eth.TX_SENT
+    assert listener.frames == mine and not listener.jammed
+
+    # The other station starts while the chip is sending: it jams and stops, and sends again after a restart.
+    talker.send(eth.PREAMBLE + frame(64), at=get_sim_time("ns") + 25_000)
+    assert await ethernet_send(chip, mine[1]) == eth.TX_COLLISION
+    assert len(listener.jammed) == 1
+    await chip.wide_transfer(host.write(host.REG_CTRL, host.ctrl(stop=[ETH_TX])))
+    await chip.wide_transfer(host.write(host.REG_CLEAR, [host.mask([ETH_TX])]))
+    await chip.wide_transfer(host.write(host.REG_CTRL, host.ctrl(start=[ETH_TX])))
+    assert await ethernet_send(chip, mine[1]) == eth.TX_SENT
+    assert listener.frames == mine + [mine[1]] and len(listener.jammed) == 1

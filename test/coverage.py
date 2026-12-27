@@ -33,6 +33,12 @@ EXPECTED = {
     ("project.v", "expr", "_unused"): "a lint sink for unused signals, constant 0",
     ("pemu_core.v", "expr", "_unused"): "a lint sink for unused signals, constant 0",
 }
+# The upper halves of the CRC's polynomial and check value are fixed, and only CRC-32 uses them.
+EXPECTED.update({
+    ("pemu_engine.v", "toggle", f"{name}[{bit}]"): "this bit of CRC-32's constant is 0"
+    for name, value in (("crc_poly", 0xEDB88320), ("crc_check", 0xDEBB20E3))
+    for bit in range(16, 32) if not (value >> bit) & 1
+})
 
 
 def run_suite(directory: Path, build: str) -> Path:

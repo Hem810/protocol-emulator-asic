@@ -42,13 +42,15 @@ from bus_models import (  # noqa: E402
     CanNode,
     DaliController,
     DaliGear,
+    EthernetListener,
+    EthernetTalker,
     UsbDevice,
     Ws2812Chain,
     spi_controller_steps,
     uart_line,
     uio_drive,
 )
-from pemu import can, dali, host, isa, onewire, swd, usb, usb_dev  # noqa: E402
+from pemu import can, dali, eth, host, isa, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.chip import Chip  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -178,6 +180,7 @@ class Lockstep:
         dut.bus_wdata.value = 0
         dut.ui_in.value = 0
         dut.uio_in.value = 0
+        dut.rxd_half.value = 0
         await ClockCycles(dut.clk, 2, FallingEdge)
         dut.rst_n.value = 1
 
@@ -236,6 +239,7 @@ class Lockstep:
 
         chip.ui_in, chip.uio_in = ui, uio
         dut.ui_in.value = ui
+        dut.rxd_half.value = (ui >> 3) & 1
         dut.uio_in.value = uio
 
         executing = isa.decode(emu.fetch()) if emu.delay == 0 else None
@@ -256,8 +260,11 @@ class Lockstep:
 
     # --- all engines, a clock at a time -----------------------------------
 
-    async def clock(self, ui: int | None = None, uio: int | None = None) -> None:
-        """Advance one clock. The host makes at most one access, taking turns between the engines."""
+    async def clock(self, ui: int | None = None, uio: int | None = None, half: int | None = None) -> None:
+        """Advance one clock. The host makes at most one access, taking turns between the engines.
+
+        `half` is the level of ui[3] half a clock earlier, for the Manchester decoder; None: as `ui` has it.
+        """
         dut, chip = self.dut, self.chip
         if ui is not None:
             chip.ui_in = ui
@@ -265,6 +272,8 @@ class Lockstep:
         if uio is not None:
             chip.uio_in = uio
             dut.uio_in.value = uio
+        chip.rxd_half = half
+        dut.rxd_half.value = (chip.ui_in >> 3) & 1 if half is None else half
         op = None
         for turn in range(NUM_ENGINES):
             e = (chip.clocks + turn) % NUM_ENGINES
@@ -292,9 +301,17 @@ class Lockstep:
         chip, dut = self.chip, self.dut
         expected = {"uo_out": chip.uo_out, "uio_out": chip.uio_out, "uio_oe": chip.uio_oe, "summary": chip.summary()}
         signals = {"uo_out": dut.uo_out, "uio_out": dut.uio_out, "uio_oe": dut.uio_oe, "summary": dut.summary}
+        expected["link_wide"], signals["link_wide"] = chip.link, dut.link_wide
+        expected["bus_room"], signals["bus_room"] = int(chip.room(int(dut.bus_engine.value))), dut.bus_room
+        decoder = dut.u_cluster.u_manchester
+        for name in ("last", "count", "bit", "waiting", "shown", "data", "strobe", "carrier"):
+            expected[f"decoder {name}"] = getattr(chip.decoder, name) & 0xFF
+            signals[f"decoder {name}"] = getattr(decoder, "bit_q" if name == "bit" else name)
         for e, emu in enumerate(chip.engines):
             core = self.engine_dut[e]
             if chip.running[e]:
+                expected[f"crc_ok[{e}]"] = int(emu.crc == emu.prog.crc_check)
+                signals[f"crc_ok[{e}]"] = core.u_engine.crc_ok
                 eng = core.u_engine
                 for name in ("pc", "x", "y", "isr", "osr", "delay", "crc", "timed_out"):
                     expected[f"{name}[{e}]"] = getattr(emu, name)
@@ -859,6 +876,7 @@ REQUIRED = (
 
 def random_program(rng: random.Random) -> Program:
     """A program of random valid instructions, including the bits that instructions ignore."""
+    crc32 = rng.random() < 0.25
     size = rng.randint(1, RANDOM_SIZE)
     words = []
     for _ in range(size):
@@ -887,8 +905,8 @@ def random_program(rng: random.Random) -> Program:
         escape_pin=rng.randrange(16),
         escape_addr=rng.randrange(size),
         timeout=256 if rng.random() < 0.05 else rng.choice([1, 2, 3, 5, 8, 13]),  # 256 is written as 0
-        crc_poly=rng.choice([0xA001, 0x14, 0x8C, 0x4CD1, rng.randrange(1, 0x10000)]),
-        crc_check=rng.choice([0, 0, 0xFFFF, rng.randrange(0x10000)]),
+        crc_poly=isa.CRC32_POLY if crc32 else rng.choice([0xA001, 0x14, 0x8C, 0x4CD1, rng.randrange(1, 0x10000)]),
+        crc_check=isa.CRC32_CHECK if crc32 else rng.choice([0, 0, 0xFFFF, rng.randrange(0x10000)]),
     )
 
 
@@ -1065,6 +1083,10 @@ async def test_random_programs_on_four_engines(dut):
         programs = {e: random_program(rng) for e in range(NUM_ENGINES)}
         ls = Lockstep(dut, programs, label=f"four random programs {index} (PEMU_SEED={seed})")
         await ls.reset_and_load()
+        for reg in (host.REG_LINK, host.REG_DECODE):  # half of them read what the decoder finds
+            await ls.access(("write", rng.randrange(NUM_ENGINES), reg, rng.randrange(256)))
+            for engine in range(NUM_ENGINES):
+                await ls.access(("read", engine, reg))
         ui = uio = 0
         for _ in range(300):
             for e in range(NUM_ENGINES):
@@ -1072,7 +1094,8 @@ async def test_random_programs_on_four_engines(dut):
                     ls.send(bytes([rng.randrange(256)]), engine=e)
             if rng.random() < 0.2:
                 ui, uio = rng.randrange(256), rng.randrange(256)
-            await ls.clock(ui, uio)
+            await ls.clock(ui, uio, half=rng.randrange(2) if rng.random() < 0.2 else None)
+            coverage["the decoder shows a bit"] += ls.chip.decoder.shown
             engines = ls.chip.engines
             for name, bits in (("uo", [e.uo_out for e in engines]), ("uio", [e.uio_oe for e in engines])):
                 if any(a & b for i, a in enumerate(bits) for b in bits[i + 1 :]):
@@ -1081,7 +1104,123 @@ async def test_random_programs_on_four_engines(dut):
                 coverage["a uio pin driven high and low at once"] += 1
     dut._log.info("%d sets of four random programs: %s", count, dict(coverage))
     assert all(coverage[name] >= 50 for name in (
-        "two engines drive one uo pin", "two engines drive one uio pin", "a uio pin driven high and low at once"))
+        "two engines drive one uo pin", "two engines drive one uio pin", "a uio pin driven high and low at once",
+        "the decoder shows a bit"))
+
+
+# --- Ethernet: the Manchester decoder, CRC-32 and the two programs ----------
+
+
+@cocotb.test()
+@cocotb.parametrize(jitter=[0, 13.5, 40])
+async def test_manchester_decoder(dut, jitter):
+    """The decoder alone, on frames whose edges are off by up to `jitter` ns. At 40 it often loses
+    its place, which takes it through its rarest paths; it only has to do what the model does."""
+    start_clock(dut)
+    ls = Lockstep(dut, assemble("idle: jmp idle"), label="decoder")
+    await ls.reset_and_load()
+    await ls.access(("write", 0, host.REG_DECODE, 1))
+    seen: Counter = Counter()
+    for run in range(12):
+        rng = random.Random(f"{jitter}/{run}")
+        data = rng.randbytes(20)
+        talker = EthernetTalker(ppm=rng.choice([-200, 0, 200]), jitter=jitter, idle=rng.randrange(2), rng=rng)
+        end = talker.send(eth.PREAMBLE + data, at=400)
+        time, bits = rng.uniform(0, 25), []
+        while time < end + 500:
+            time += 25
+            half, full = talker.level(time - 12.5), talker.level(time)
+            decoder = ls.chip.decoder
+            changed, before = (half != decoder.last, full != half), decoder.carrier
+            await ls.clock(full << 3, half=half)
+            seen["a bit waited"] += decoder.waiting
+            seen["carrier lost"] += before and not decoder.carrier
+            seen["two edges in a clock"] += all(changed)
+            if decoder.shown:
+                bits.append(decoder.data)
+        want = [(byte >> bit) & 1 for byte in data for bit in range(8)]
+        if jitter < 14:
+            assert "".join(map(str, want)) in "".join(map(str, bits))
+    dut._log.info("jitter %s: %s", jitter, dict(seen))
+    assert seen["carrier lost"] >= 12
+    if jitter > 14:
+        assert seen["a bit waited"] and seen["two edges in a clock"]
+    # Off: it finds nothing and the programs read the pins again.
+    await ls.access(("write", 0, host.REG_DECODE, 0xFE))
+    for _ in range(40):
+        await ls.clock(rng.randrange(256))
+
+
+class EthernetCable:
+    """The two pairs of a cable, a clock at a time, around the programs of a Lockstep."""
+
+    TXD, TXEN = 1, 2  # bits of uo
+
+    def __init__(self, ls: Lockstep, talker: EthernetTalker, phase: float = 3):
+        self.ls, self.talker, self.time = ls, talker, phase
+        self.listener = EthernetListener(25)
+
+    async def clock(self) -> None:
+        self.time += 25
+        await self.ls.clock(self.talker.level(self.time) << 3, half=self.talker.level(self.time - 12.5))
+        out = self.ls.chip.uo_out
+        self.listener.step(int(bool(out & self.TXD)), int(bool(out & self.TXEN)))
+
+
+def ethernet_frame(rng: random.Random, size: int = 64) -> bytes:
+    return eth.build(b"\x02\0\0\0\0\x01", b"\x02\0\0\0\0\x02", 0x0800, rng.randbytes(size - 18))
+
+
+@cocotb.test()
+async def test_ethernet(dut):
+    """A station: it receives a good and a damaged frame, waits for quiet, sends one, and jams on a collision."""
+    TX, RX = 1, 2
+    start_clock(dut)
+    ls = Lockstep(dut, {TX: load("eth_tx.s", None), RX: load("eth_rx.s", None)}, label="ethernet")
+    await ls.reset_and_load(start=False)
+    for reg in (host.REG_CRC_POLY_L, host.REG_CRC_POLY_H, host.REG_CRC_CHECK_L, host.REG_CRC_CHECK_H):
+        await ls.access(("write", RX, reg, 0x5A))  # CRC-32 takes no notice of these
+    await ls.access(("write", 0, host.REG_DECODE, 1))
+    await ls.transaction(0, host.REG_CTRL, host.ctrl(start=[TX, RX]))
+    rng = random.Random(7)
+    talker = EthernetTalker(ppm=100, jitter=10, rng=rng)
+    good, bad, mine = ethernet_frame(rng), bytearray(ethernet_frame(rng)), ethernet_frame(rng, 70)
+    bad[30] ^= 0x10
+    end = talker.send(eth.PREAMBLE + good, at=500)
+    end = talker.send(eth.PREAMBLE + bad, at=end + 9_300)
+    cable = EthernetCable(ls, talker)
+    chip = ls.chip
+
+    async def until_flag(engine: int, clocks: int = 9_000) -> int:
+        for _ in range(clocks):
+            await cable.clock()
+            if chip.engines[engine].flags:
+                flags = chip.engines[engine].flags
+                await ls.access(("write", engine, host.REG_FLAGS, flags), sel=False)
+                cable.time += 25
+                return flags
+        raise AssertionError("no flag")
+
+    for data, flag in ((good, eth.RX_GOOD), (bytes(bad), eth.RX_BAD)):
+        flags = await until_flag(RX)
+        for _ in range(8):
+            await cable.clock()
+        assert (bytes(ls.inbox[RX]), flags) == (data, flag)
+        ls.inbox[RX].clear()
+
+    ls.send(eth.to_send(mine), engine=TX)
+    assert await until_flag(TX) == eth.TX_SENT
+    for _ in range(20):
+        await cable.clock()
+    assert cable.listener.frames == [mine]
+    assert cable.listener.starts[0] >= end - 300 + 9_600
+
+    ls.send(eth.to_send(mine), engine=TX)
+    talker.send(eth.PREAMBLE + good, at=cable.time + 14_000)  # the chip waits 9.7 us
+    assert await until_flag(TX) == eth.TX_COLLISION
+    for _ in range(40):
+        await cable.clock()
+    assert len(cable.listener.jammed) == 1 and cable.listener.frames == [mine]
 
 
 @cocotb.test()
