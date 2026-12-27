@@ -7,9 +7,15 @@
 module tb ();
 
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
+  // With PINS_VCD (sigrok.py), only the chip's pins, to a VCD file.
   initial begin
+`ifdef PINS_VCD
+    $dumpfile("pins.vcd");
+    $dumpvars(0, ui_in, uo_out, uio_in, uio_out, uio_oe);
+`else
     $dumpfile("tb.fst");
     $dumpvars(0, tb);
+`endif
     #1;
   end
 

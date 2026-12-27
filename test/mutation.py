@@ -475,7 +475,7 @@ FIRMWARE = [
 ]
 
 
-TIMEOUT = 15 * 60  # seconds; a full run of either cocotb suite takes about a minute
+TIMEOUT = 15 * 60  # seconds; a full run of either cocotb suite takes a minute or two
 
 
 def cocotb_tests_pass(directory: Path) -> bool:

@@ -5,7 +5,7 @@ VENV := $(CURDIR)/.venv/bin
 
 SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v
 
-.PHONY: test test-sw test-rtl coverage formal mutation lint synth clean
+.PHONY: test test-sw test-rtl coverage formal mutation sigrok lint synth clean
 
 test: test-sw test-rtl
 
@@ -34,6 +34,11 @@ formal:
 mutation:
 	$(VENV)/python test/mutation.py
 
+# Record the chip's pins in the end-to-end tests and check every bus with sigrok's protocol
+# decoders. Needs sigrok-cli; see test/sigrok.py to run it from a container
+sigrok:
+	$(VENV)/python test/sigrok.py
+
 # Verilator lint. The template names the top-level file project.v, which is
 # what -Wno-DECLFILENAME is for.
 lint:
@@ -49,7 +54,7 @@ synth:
 	@awk '/Printing statistics/ {out = ""} {out = out $$0 "\n"} END {printf "%s", out}' runs/synth.log | grep -E 'cells$$|[$$]_'
 
 clean:
-	rm -rf test/sim_build test/results.xml test/tb.fst test/__pycache__
+	rm -rf test/sim_build test/results.xml test/tb.fst test/pins.vcd test/__pycache__
 	rm -rf test/engine/sim_build test/engine/results.xml test/engine/tb_cluster.fst
 	rm -rf test/engine/sim_build_coverage test/coverage.dat test/engine/coverage.dat
 	rm -rf formal/logs

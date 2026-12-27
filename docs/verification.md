@@ -11,11 +11,12 @@ of it, and a mutation check then tests the tests.
 | Firmware on several engines at once | The same bus models, and each other | `sw/tests/test_multi.py` |
 | RTL: the four engines with their memory, pins and registers | The chip model, compared at every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
+| The signals on the chip's pins | sigrok's protocol decoders, written by others | `test/sigrok.py` |
 | RTL: the FIFOs, the program memory, the SPI interface | Reference models, proved equal for every input sequence | `formal/run.py` |
 | All of the tests | Deliberately broken RTL and firmware | `test/mutation.py` |
 
-Run everything with `make test`, the proofs with `make formal`, and the mutation check with
-`make mutation`.
+Run everything with `make test`, the proofs with `make formal`, the mutation check with
+`make mutation`, and the sigrok check with `make sigrok`.
 
 ## Firmware against bus models
 
@@ -243,6 +244,42 @@ chip's clock, and device models sit on the program's pins.
   speed (a bit is 3.2 us), so that the test's SPI host, which polls the status register
   between transfers, keeps the 4-byte FIFOs moving.
 
+## The signals, read by sigrok
+
+The bus models and the firmware were written for the same project, so both could rest on the same
+wrong idea of a protocol. sigrok's protocol decoders were written by other people. `make sigrok`
+(`test/sigrok.py`) runs the end-to-end tests on the RTL with the chip's pins recorded, gives the
+lines of each bus to `sigrok-cli`, and compares every line it reports, its warnings and errors
+included, with what the test sent and received. With sigrok-cli 0.7.2 and libsigrokdecode 0.5.3
+it agrees on all 19 recordings:
+
+| Bus | What sigrok reads |
+| --- | --- |
+| UART, transmit and receive | the bytes, with no framing warning |
+| SPI controller in modes 0-3, SPI target | the bytes both ways, for each time CS is low |
+| I2C controller, target, and both on one chip | START, the address, every byte with its ACK or NACK, the repeated START, STOP |
+| JTAG | the TAP's states, both IDCODEs, the IR scan, the USER register written and read back |
+| SWD | the line resets, the switch from JTAG, DPIDR, CTRL/STAT written and read, each with OK |
+| WS2812 | both colours, and the reset |
+| 1-Wire | the reset, the presence pulse, READ ROM and the ROM |
+| PS/2 | the keyboard's three bytes and the host's command, all with good parity |
+| CAN | a standard frame each way and an extended one: identifier, length, data, ACK, end of frame |
+| USB host | the bus reset, GET_DESCRIPTOR and SET_ADDRESS packet by packet, good CRCs |
+| USB device | the enumeration, SET_CONFIGURATION and a keyboard report, good CRCs |
+| DALI | commands by name, the level, two answers; the third, from two gear at once, is unreadable, as it should be |
+
+Three things to know about it:
+
+- To keep the simulation short, the tests run USB at 1/4.8 of its speed, and 1-Wire, PS/2 and
+  DALI ten times too fast. sigrok is told a sample rate that puts them back at the protocol's own.
+- sigrok's PS/2 decoder reports a frame of 11 clocks at the 12th falling edge, and so loses the
+  start of a frame that follows. The script gives it the frames in pieces, with a clock after each.
+- It reads the data and does not judge timing margins; the bus models do that.
+
+The check was tried on spoiled recordings: on each kind of bus, one edge near the middle was held
+back by about a bit or half a clock. It noticed every one but an SPI CS edge moved while the
+clock was still idle, which changes no data; nine edges inside the SPI transfer were all noticed.
+
 ## Formal checks
 
 Simulation shows that the RTL is right for the inputs the tests give it. `formal/run.py`
@@ -326,7 +363,8 @@ and the registers; and 12 for v4: WATCH, `in timeout`, the CRC unit and its sett
 285 are caught. The 13 mutants in the modules with formal
 properties, two of them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
-counts as caught.
+counts as caught. The whole check was last run after DALI was added, on the RTL and firmware of
+`8df7ac1`: every mutant was caught, one of them (a USB host that waits for ever) by that limit.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -437,17 +475,17 @@ could cut off an ACK.
 Every push runs the Tiny Tapeout `gds` workflow: synthesis, place and route on IHP CMOS5L at
 8x4 tiles with a 20 ns clock, the precheck, and the end-to-end tests on the gate-level netlist.
 
-| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) | v4, new tools (`881536c`) |
-| --- | --- | --- | --- | --- | --- | --- |
-| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
-| Precheck | passed | passed | passed | passed | passed | passed |
-| Setup, hold violations | none | none | none | none | none | none |
-| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns | 2.9 ns |
-| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none | 10, 8, none |
-| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed | 33 of 33 passed |
-| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) | 45,397 (5,691 flip-flops) |
-| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% | 63.2% |
-| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min | 114 min, 49 min |
+| | v1 (`0f05106`) | v2 (`4e9951a`) | v3 (`cf63bbd`) | v3, held writes (`2e534bd`) | v4 (`4cf8933`) | v4, new tools (`881536c`) | v4, hold margin 0.2 ns (`8df7ac1`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Engines, program memory | 1, 32 instructions | 1, 64 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions | 4, 256 instructions |
+| Precheck | passed | passed | passed | passed | passed | passed | passed |
+| Setup, hold violations | none | none | none | none | none | none | none |
+| Worst setup slack, slow corner | | | 2.1 ns | 5.1 ns | 3.5 ns | 2.9 ns | 2.7 ns |
+| Slew, capacitance, antenna warnings | none | none | 22, 14, 1 net | 2, 14, none | 9, 20, none | 10, 8, none | 11, 9, none |
+| Gate-level end-to-end tests | 12 of 12 passed | 16 of 16 passed | 28 of 28 passed | 28 of 28 passed | 29 of 29 passed | 33 of 33 passed | 33 of 33 passed |
+| Standard cells after place and route | | 9,898 (1,327 flip-flops) | 46,061 (5,239 flip-flops) | 41,973 (5,423 flip-flops) | 48,531 (5,691 flip-flops) | 45,397 (5,691 flip-flops) | 48,897 (5,691 flip-flops) |
+| Effective utilisation | 6.7% | 11.1% | 60.6% | 59.4% | 63.8% | 63.2% | 67.9% |
+| Build time, then precheck | 70 min, 34 min | 69 min, 41 min | 167 min, 57 min | 105 min, 64 min | 219 min, 57 min | 114 min, 49 min | 153 min, 60 min |
 
 The protocols added with v2 frozen (commit `a740385`, the same RTL as v2) went through the flow
 too: precheck passed and all 24 end-to-end tests passed on the gate-level netlist.
@@ -542,11 +580,24 @@ from the Tiny Tapeout default of 0.1 ns to 0.2 ns; it is the only setting there 
 the default. The flow repairs hold once, right after building the clock tree and before routing,
 and stops when its estimate reaches that margin. In this run it stopped at 0.100 ns, after
 inserting 6,478 delay cells (16% more cell area), and by the end of routing nearly all of that
-was gone. The new setting has not been through the flow yet.
+was gone.
 
-That run is also the first with every job green. The `viewer` job, which publishes the layout to
-GitHub Pages, had failed on all the runs before it because Pages was off while the repository
-was private. The layout is now at <https://hem810.github.io/protocol-emulator-asic/>.
+The run on `8df7ac1` tested the new setting and nothing else: same RTL, same tools and process
+kit, the same synthesis result, and no other difference in the resolved configuration.
+
+- Hold slack at the fast corner went from 0.003 ns to 0.157 ns (typical corner 0.19 ns to
+  0.40 ns, slow corner 0.53 ns to 0.82 ns). The repair inserted 9,913 delay cells instead of
+  6,478 and reached its 0.200 ns.
+- That is 48,897 cells instead of 45,397, and 820,365 um2 instead of 763,919: 67.9% utilisation
+  instead of 63.2%. Setup slack at the slow corner went from 2.9 ns to 2.7 ns.
+- 11 slew, 9 capacitance and 27 fanout warnings, against 10, 8 and 21. No antenna violations.
+- Precheck passed, and all 33 end-to-end tests passed on the gate-level netlist. The gate-level
+  run took 105 minutes instead of 55: every test, short or long, ran at about half the speed,
+  which points to a slower CI machine rather than to the netlist.
+
+The run on `881536c` was also the first with every job green. The `viewer` job, which publishes
+the layout to GitHub Pages, had failed on all the runs before it because Pages was off while the
+repository was private. The latest layout is at <https://hem810.github.io/protocol-emulator-asic/>.
 
 Locally:
 

@@ -19,15 +19,16 @@ verified.
   engine, instruction set v2, 64 instructions) passed the Tiny Tapeout flow: GDS, precheck, no
   timing violations at 50 MHz, and all end-to-end tests on the gate-level netlist, at 11.1%
   utilisation of 8x4 tiles. This version, four engines on instruction set v4 (with a CRC unit
-  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 2.9 ns of setup
-  slack, and all 33 end-to-end tests on the gate-level netlist, at 63.2% utilisation. See
+  and a timed wait for a change), passed it too: precheck, timing at 50 MHz with 2.7 ns of setup
+  slack, and all 33 end-to-end tests on the gate-level netlist, at 67.9% utilisation. See
   `docs/verification.md`, or [open the layout in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 - **RTL (`src/`)**: matches the chip model clock for clock on every firmware program, on four
   programs at once, and on 120,000 ticks of random programs placed on random engines. The
   tests reach every line and branch of the RTL and all but three toggles, none of which can
   change (`make coverage`, under Verilator). The
   FIFOs, the program memory and the SPI interface are also proved formally against reference
-  models, for every input sequence (`formal/run.py`).
+  models, for every input sequence (`formal/run.py`). sigrok's protocol decoders, written by
+  others, read the right data off the chip's pins for all eleven protocols (`make sigrok`).
 - **Software model (`sw/pemu/`)**: instruction set v4 (see `sw/pemu/isa.py`), an assembler, a
   tick-accurate emulator of one engine and a model of the whole chip (`chip.py`) that takes
   the same SPI bytes as the real one. Iterate on the architecture here first; the model is the
@@ -62,10 +63,11 @@ verified.
 | `src/` | Verilog: `project.v` (chip top level), `pemu_host.v` (SPI to register accesses), `pemu_cluster.v` (four engines, program memory blocks, shared pins, chip registers), `pemu_core.v` (one engine with its FIFOs, flags and settings), `pemu_engine.v`, `pemu_fifo.v`, `pemu_progmem.v`; LibreLane `config.json` |
 | `test/` | End-to-end tests of the chip through its pins; they also run on the gate-level netlist |
 | `test/engine/` | Lockstep tests: the RTL cluster against the chip model |
-| `test/mutation.py` | Mutation check for the RTL and the firmware |
+| `test/mutation.py`, `test/coverage.py` | Mutation check for the RTL and the firmware; RTL coverage |
+| `test/sigrok.py` | Checks the signals on the chip's pins with sigrok's protocol decoders |
 | `formal/run.py` | Formal proofs of the properties in the RTL's `ifdef FORMAL` blocks (Yosys and Z3) |
-| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `can.py`, `jtag.py`, `onewire.py`, `swd.py`, `usb.py` |
-| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s`, `can_tx.s`, `can_rx.s` |
+| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `can.py`, `dali.py`, `jtag.py`, `onewire.py`, `swd.py`, `usb.py`, `usb_dev.py` |
+| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s`, `usb_dev_rx.s`, `usb_dev.s`, `can_tx.s`, `can_rx.s`, `dali.s`, `dali_gear.s` |
 | `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
 | `docs/writeup.md` | The write-up: the chip, its design, the protocols, the verification, and how AI was used |
@@ -82,6 +84,7 @@ Needs Python 3.10+ and Icarus Verilog (`brew install icarus-verilog`).
     make coverage    # the RTL tests again under Verilator, with line, branch and toggle coverage
     make formal      # prove the FIFO, memory and SPI interface properties (Yosys; Z3 comes from pip)
     make mutation    # break the RTL and firmware on purpose; the tests must notice
+    make sigrok      # read every bus on the chip's pins with sigrok's decoders (needs sigrok-cli; see test/sigrok.py)
     make lint        # Verilator lint (brew install verilator)
     make synth       # rough cell count and longest path with Yosys (brew install yosys)
 
