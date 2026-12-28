@@ -42,7 +42,8 @@ tested firmware (`sw/`): a UART transmitter and receiver, an SPI controller and 
 four modes, an I2C controller and target, a JTAG controller, a WS2812 LED driver, a 1-Wire
 controller, a PS/2 host, an SWD debug probe, a low-speed USB host and device, a CAN node, a DALI
 controller and control gear, and a 10 Mbit/s Ethernet station (a transmitter and a receiver on
-two engines). The RTL is checked against the chip model clock
+two engines). There are also three programs for debugging a bus: an I2C recorder, an I2C fault
+injector and a timer for unknown lines. The RTL is checked against the chip model clock
 by clock (`docs/verification.md`).
 
 ### Pins
@@ -149,6 +150,12 @@ On the demo board, `sw/board/pemu_board.py` does all of this from MicroPython (s
 beside it). With `sw/programs/uart_tx.s` loaded, every byte written to the FIFO comes out of `uo[4]` at
 115200 baud, 8N1. With `sw/programs/uart_rx.s` on another engine and `uo[4]` wired to `ui[3]`,
 the same bytes can be read back from that engine's FIFO.
+
+To see what happens on an I2C bus, load `sw/programs/i2c_spy.s` with the bus on `uio[2]` (SCL) and
+`uio[3]` (SDA), read its bytes, and give them to `I2cLog` in `sw/pemu/debug.py`. It never drives a
+pin. `sw/programs/i2c_fault.s`, on another engine, spoils one chosen bit: `force_low()` and
+`stretch()` in the same file build the three bytes it wants. The bus can be outside the chip, or
+between the I2C controller and target on the other two engines; `make demo` shows that.
 
 ## External hardware
 

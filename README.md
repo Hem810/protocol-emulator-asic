@@ -54,13 +54,16 @@ verified.
   bus, as a controller and as control gear (`dali.s` and `dali_gear.s`: Manchester coding both
   ways; `sw/pemu/dali.py` gives gear short addresses by the random address search), and a 10
   Mbit/s Ethernet station (`eth_tx.s` and `eth_rx.s` on two engines: half duplex, frames of up to
-  1,518 bytes streamed by the host, collisions, the FCS checked on the chip). Each is
-  tested against a bus model or against its counterpart, all twenty run on the chip, and they run side by side on the four engines.
+  1,518 bytes streamed by the host, collisions, the FCS checked on the chip). Three more debug a
+  bus: an I2C recorder that never drives a pin (`i2c_spy.s`), an I2C fault injector that spoils one
+  chosen bit (`i2c_fault.s`), and a timer for unknown lines (`edges.s`); `make demo` runs them
+  beside an I2C controller and device on one chip. Each is
+  tested against a bus model or against its counterpart, all 23 run on the chip, and they run side by side on the four engines.
   SPI modes 1-3 and everything from JTAG to SWD were written after the instruction set was
   frozen and needed no change to it, and neither did running them four at a time. The USB host
   was the first to ask for more: v4 is what it asked for, and it runs every earlier program
-  unchanged. CAN, the USB device and DALI were then written against v4 frozen, and needed no
-  change either. Ethernet needed no new instruction, but three additions to the hardware: a line
+  unchanged. CAN, the USB device, DALI and the bus debugging programs were then written against v4 frozen, and
+  needed no change either. Ethernet needed no new instruction, but three additions to the hardware: a line
   decoder, a wider host link and CRC-32.
   `docs/isa-notes.md` records what each round of firmware found missing and how the next
   version answered it.
@@ -76,8 +79,9 @@ verified.
 | `test/mutation.py`, `test/coverage.py` | Mutation check for the RTL and the firmware; RTL coverage |
 | `test/sigrok.py` | Checks the signals on the chip's pins with sigrok's protocol decoders |
 | `formal/run.py` | Formal proofs of the properties in the RTL's `ifdef FORMAL` blocks (Yosys and Z3) |
-| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `manchester.py` (its line decoder), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `can.py`, `dali.py`, `eth.py`, `jtag.py`, `onewire.py`, `swd.py`, `usb.py`, `usb_dev.py` |
-| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s`, `usb_dev_rx.s`, `usb_dev.s`, `can_tx.s`, `can_rx.s`, `dali.s`, `dali_gear.s`, `eth_tx.s`, `eth_rx.s` |
+| `sw/pemu/` | `isa.py` (instruction set), `asm.py` (assembler), `emu.py` (one engine), `chip.py` (the whole chip as the host sees it), `manchester.py` (its line decoder), `host.py` (host side of the SPI interface, and placing programs in memory), `image.py` (programs as images for the board); host-side drivers for firmware: `can.py`, `dali.py`, `debug.py`, `eth.py`, `jtag.py`, `onewire.py`, `swd.py`, `usb.py`, `usb_dev.py` |
+| `sw/programs/` | Firmware: `uart_tx.s`, `uart_rx.s`, `spi_controller.s`, `spi_target.s`, `i2c_controller.s`, `i2c_target.s`, `jtag.s`, `ws2812.s`, `onewire.s`, `ps2_host.s`, `swd.s`, `usb_host.s`, `usb_dev_rx.s`, `usb_dev.s`, `can_tx.s`, `can_rx.s`, `dali.s`, `dali_gear.s`, `eth_tx.s`, `eth_rx.s`, `i2c_spy.s`, `i2c_fault.s`, `edges.s` |
+| `sw/demo.py` | Four engines debugging a bus, on the chip model (`make demo`) |
 | `sw/board/` | `pemu_board.py`: the host side in MicroPython, for the demo board's RP2350; how to set it up and use it |
 | `sw/tests/` | pytest tests for the assembler, emulator, chip model and firmware, alone and several at once; `bus_models.py` has a model of the device or bus for each protocol |
 | `docs/writeup.md` | The write-up: the chip, its design, the protocols, the verification, and how AI was used |
@@ -90,6 +94,7 @@ verified.
 Needs Python 3.10+ and Icarus Verilog (`brew install icarus-verilog`).
 
     python3 -m venv .venv && .venv/bin/pip install -r test/requirements.txt
+    make demo        # one chip runs an I2C bus, records it and injects faults, on the chip model
     make test        # or: make test-sw / make test-rtl
     make coverage    # the RTL tests again under Verilator, with line, branch and toggle coverage
     make formal      # prove the FIFO, memory and SPI interface properties (Yosys; Z3 comes from pip)

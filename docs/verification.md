@@ -7,7 +7,7 @@ of it, and a mutation check then tests the tests.
 | --- | --- | --- |
 | Assembler and emulator | Hand-written expectations, one behaviour per test | `sw/tests/test_pemu.py` |
 | Chip model: four engines, shared memory and pins, host registers | Hand-written expectations | `sw/tests/test_chip.py`, `test_host.py` |
-| Firmware, all twenty programs | Bus models that follow the protocol, not the program | `sw/tests/` |
+| Firmware, all 23 programs | Bus models that follow the protocol, not the program | `sw/tests/` |
 | Firmware on several engines at once | The same bus models, and each other | `sw/tests/test_multi.py` |
 | RTL: the four engines with their memory, pins and registers | The chip model, compared at every tick | `test/engine/` |
 | The whole chip, through its pins | An SPI host and the same bus models | `test/test.py` |
@@ -158,6 +158,27 @@ being right, the tests check:
   arrived at each; at 15 ns, 214 of 300. With every edge off by the full amount, early or late at
   random, 120 of 120 at 12 ns, 27 at 12.5 ns and 1 at 13.5 ns. No damaged frame was passed as good.
 
+- **Bus debugging** (`sw/tests/test_debug.py`):
+  - The recorder is compared with an onlooker written from the I2C rules, `I2cMonitor`. The two
+    see buses drawn step by step at the shortest times of fast mode and fast mode plus (0.26 us
+    high, 0.5 us low), with data that changes as early and as late as is allowed: random transfers
+    with repeated STARTs, empty ones, and bytes cut short after every number of bits. It also joins a
+    bus in the middle of a transfer, and may never drive a pin. The onlooker and the drawing were
+    first tried on each other, on 3,000 random buses.
+  - The injector works on a live bus between the controller firmware and a device: every bit of two
+    bytes forced low at 100 kHz and at 385 kHz with slow edges, a bit that is low already, a byte
+    the device sends, an ACK for a device that is not there, and the clock held at four places for
+    10 to 102 us, with every other clock unchanged. It leaves other addresses, the other direction
+    and later transfers alone, and gives up when the transfer ends first. The bus timing is checked
+    throughout, and in every transfer the recorder and the onlooker must agree.
+  - The timer: 720 random levels from 6 to 1,500 ticks are each right to 1 tick, or to 5 beside a
+    rollover of its counter, and errors do not add up. From a line of text at 9,600 baud to 1
+    Mbaud, the host finds the bit time to 0.5%, loads the UART receiver at that speed, and reads
+    the next text.
+
+  Measured beyond the tests: the recorder followed all of 60 random buses at 1.9 MHz (0.32 us low,
+  0.2 us high), and lost some at 2.3 MHz.
+
 ## Firmware on several engines
 
 `sw/tests/test_multi.py` runs the firmware in the chip model (`sw/pemu/chip.py`), several
@@ -170,6 +191,9 @@ programs at a time, each loaded through the same host code that drives the real 
 - **USB beside three other protocols:** the USB host, in four blocks, enumerates a device with
   a clock 1% fast and jittery transitions while UART out and back and the LEDs run on the other
   three engines, with seven of the eight blocks of program memory in use.
+- **Debugging a bus:** the I2C controller, target, recorder and fault injector on four engines, in
+  seven blocks, with only pull-ups outside; and the demo (`sw/demo.py`), which loads one of the four
+  engines again, twice, while the other three keep the bus going.
 - **The chip talking to itself:** the I2C controller and target on two engines, sharing SCL and
   SDA with only pull-ups, with the I2C bus timing checked; and the SPI controller and target on
   two engines in all four modes.
@@ -242,6 +266,9 @@ chip's clock, and device models sit on the program's pins.
 - **DALI:** the controller on engine 0 and the gear on engine 1, on one pin with a model gear,
   at ten times DALI's speed: the controller queries and sets the chip's own gear, and both gear
   answer a broadcast at once.
+- **Bus debugging:** the I2C controller, target, recorder and fault injector on one chip. A bit
+  is forced low and an ACK is faked, and the host reads the recorder's log as it comes. In a second
+  test the timer measures a serial line, and the receiver loaded in its place reads the next text.
 - **Every pin both ways:** a program reads `ui[0..7]` and `uio[0..7]` and drives `uo[0..6]`
   and `uio[0..7]` while the host walks a 1 and a 0 across each, then lets the `uio` pins go;
   and a flag from engines 1, 2 and 3 shows in the summary byte. Coverage found that the other
@@ -291,13 +318,14 @@ wrong idea of a protocol. sigrok's protocol decoders were written by other peopl
 (`test/sigrok.py`) runs the end-to-end tests on the RTL with the chip's pins recorded, gives the
 lines of each bus to `sigrok-cli`, and compares every line it reports, its warnings and errors
 included, with what the test sent and received. With sigrok-cli 0.7.2 and libsigrokdecode 0.5.3
-it agrees on all 19 recordings:
+it agrees on all 20 recordings:
 
 | Bus | What sigrok reads |
 | --- | --- |
 | UART, transmit and receive | the bytes, with no framing warning |
 | SPI controller in modes 0-3, SPI target | the bytes both ways, for each time CS is low |
 | I2C controller, target, and both on one chip | START, the address, every byte with its ACK or NACK, the repeated START, STOP |
+| I2C with faults injected | the bit forced low, and the ACK from a device that is not there: the same as the chip's own recorder |
 | JTAG | the TAP's states, both IDCODEs, the IR scan, the USER register written and read back |
 | SWD | the line resets, the switch from JTAG, DPIDR, CTRL/STAT written and read, each with OK |
 | WS2812 | both colours, and the reset |
@@ -400,19 +428,21 @@ The first measurement found two gaps, both now closed:
 
 ## Mutation check
 
-`test/mutation.py` applies one small change at a time to the RTL or a firmware program and
-runs the tests. A change the tests do not catch is a gap in the tests. There are 225 firmware
-mutants (39 of them in the USB device, 29 in DALI, 27 in CAN, 21 in the USB host, 20 in Ethernet,
-13 in PS/2 and 13 in 1-Wire), 32 host-interface mutants (11 of them in the wide link and the
-decoder's input, and 3 that swap two pins in the top level's wiring) and 82 engine and cluster
-mutants (the engine's 27 from v2; 20 for v3: the shared pins, the program memory blocks and their
-held writes, the start address and the registers; 12 for v4: WATCH, `in timeout`, the CRC unit
-and its settings; and 23 for Ethernet: the decoder and CRC-32), and all 339 are caught. The 20
-mutants in the modules with formal properties, two of them only there, are also run against the
-proofs alone, and all are caught.
+`test/mutation.py` applies one small change at a time to the RTL or a firmware program and runs
+the tests. A change the tests do not catch is a gap in the tests. There are 257 firmware mutants
+(39 of them in the USB device, 32 in the bus debugging programs, 29 in DALI, 27 in CAN, 21 in
+the USB host, 20 in Ethernet, 13 in PS/2 and 13 in 1-Wire), 32 host-interface mutants (11 of
+them in the wide link and the decoder's input, and 3 that swap two pins in the top level's
+wiring) and 82 engine and cluster mutants (the engine's 27 from v2; 20 for v3: the shared pins,
+the program memory blocks and their held writes, the start address and the registers; 12 for v4:
+WATCH, `in timeout`, the CRC unit and its settings; and 23 for Ethernet: the decoder and
+CRC-32), and all 371 are caught. The 20 mutants in the modules with formal properties, two of
+them only there, are also run against the proofs alone, and all are caught.
 A mutant that hangs the simulator, or the software tests, is stopped after 15 minutes and
 counts as caught. The whole check was last run after Ethernet was added, on the RTL and firmware of
 `310284d`: every mutant was caught, one of them (a USB host that waits for ever) by that limit.
+The 32 in the bus debugging programs came later. They changed neither the RTL nor any earlier
+program, so only they were run, against the tests that load those programs.
 
 It has found four real gaps in the tests, all now closed, and one instruction that did nothing
 (in `jtag.s`, now removed; see `docs/isa-notes.md`):
@@ -506,6 +536,11 @@ The USB device, also on v4 frozen, found three gaps in its own tests and one in 
   it (both make D+ fall), so it acknowledged the packet. It now checks for SE0 there.
 - One mutant, which watched for the SYNC's bits 4 ticks late, survived because the receiver's
   window is 8 ticks either side and copes; it was replaced by one that changes the behaviour.
+
+The bus debugging programs found four gaps, all closed. Two were in tests that joined a busy bus:
+one looked only at the end of the log, and in the other no data looked like the address. The timer was
+never started on a line that was already low. And a recorder running at a third of its speed
+passed, because the test counted the program's ticks and not nanoseconds.
 
 Ethernet found one gap in its tests, now closed: three mutants that each dropped one of the
 transmitter's checks for a quiet line survived. The checks overlap, so a missing one only shows
@@ -695,6 +730,8 @@ Locally:
 
 - Ethernet has only met models: no line driver, receiver, transformer or cable, and no real station.
   The jitter is random; real jitter depends on the data.
+- The I2C recorder and fault injector have not met a real bus. They have no filter for glitches,
+  and the recorder takes SDA moving a clock before SCL falls for a START or STOP.
 - No FPGA run. Formal properties cover the FIFOs, the program memory and the SPI interface,
   not the engine or the cluster: those are checked against the chip model in simulation.
 - The top level synchronises every input, so a program sees its inputs two clocks late. The

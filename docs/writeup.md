@@ -24,10 +24,13 @@ tiles.
   small line decoder, a wider host link and CRC-32, for 3 points of the area (section 3).
 - **Engines work together.** Each reads the pins as the others drive them, so two can share one
   protocol (the CAN node, the USB device) or test each other over the chip's own pins.
+- **One chip can run a bus, record it and break it.** On its four engines sit an I2C controller,
+  a device, a recorder that never touches the bus, and a fault injector that spoils one chosen
+  bit. `make demo` shows it on the chip model (section 5).
 - **It is verified in layers, each against something written independently of it:** bus models
   written from the standards, a golden model compared with the RTL on every clock, end-to-end
   tests on the RTL and the gate-level netlist, and three formal proofs. The tests reach every
-  line and branch, and tests and proofs together catch all 341 faults put in on purpose.
+  line and branch, and tests and proofs together catch all 373 faults put in on purpose.
   sigrok, an open-source logic analyser whose decoders were written by other people, reads the
   right data off the chip's pins for the eleven protocols it has a decoder for.
 - **It passes the Tiny Tapeout flow:** precheck, timing at 50 MHz with 2.5 ns of setup slack at
@@ -35,7 +38,7 @@ tiles.
   in 70.9% of the area.
   [The layout opens in a 3D viewer](https://hem810.github.io/protocol-emulator-asic/).
 
-Everything here can be rerun from the repository: `make test`, `make coverage`, `make formal`,
+Everything here can be rerun from the repository: `make demo`, `make test`, `make coverage`, `make formal`,
 `make mutation`, `make sigrok`. Two longer documents hold the detail: `docs/isa-notes.md` on the
 design, and `docs/verification.md` on the testing.
 
@@ -175,6 +178,7 @@ against an instruction set that was not changed for them.
 | Low-speed USB device, on v4 | `usb_dev_rx.s` and `usb_dev.s`, on two engines | 64 and 185 | none |
 | DALI controller and control gear, on v4 | `dali.s` and `dali_gear.s` | 80 and 77 | none |
 | 10 Mbit/s Ethernet station, on v4 | `eth_tx.s` and `eth_rx.s`, on two engines | 56 and 34 | none, but three additions to the hardware |
+| I2C recorder, I2C fault injector, pulse timer, on v4 | `i2c_spy.s`, `i2c_fault.s`, `edges.s` (section 5) | 43, 42 and 23 | none |
 
 Most of the work is done by general features: side-set for clocks, open-drain pins, `jmp osr` to
 read control bits from the host, and waits that give up. Some protocols needed a trick:
@@ -319,6 +323,45 @@ through the chip's pins, on the gate-level netlist too.
 - **Loading while running.** The host can halt, load and restart one engine while the others
   keep running, and the chip refuses a write into a running engine's blocks.
 
+### Debugging a bus from inside
+
+Three programs, written with v4 frozen, make the chip a tool for debugging buses:
+
+- **`i2c_spy.s` records.** It writes down every START, STOP, byte and ACK on an I2C bus, and
+  where a byte was cut short, and never drives a pin. It is tested at the specification's
+  shortest times up to 1 MHz.
+- **`i2c_fault.s` injects a fault.** It waits for an address, counts clocks, and spoils exactly
+  one. It holds SDA low, so a 1 becomes a 0 or a missing ACK appears, or it holds SCL low.
+- **`edges.s` times an unknown line.** The host works out the speed from the lengths, and loads
+  the program that reads it.
+
+They run beside the bus's own controller and device, in seven of the eight blocks, with nothing
+outside but pull-ups. This is part of what `make demo` prints, on the chip model:
+
+```
+The same write, with bit 4 of its second data byte held low
+  recorder     S 50w+ 20+ ef+ 55+ P
+  controller   every byte acknowledged
+  device       received 20 ef 55
+  injector     done
+
+A write to 33, which is not there
+  recorder     S 33w- 01- P
+  controller   saw a NACK
+
+The same, with the ACK it is waiting for
+  recorder     S 33w+ 01- P
+```
+
+The first case is the kind of fault that is hard to find. The byte sent was `ff`, every byte was
+acknowledged, and the device has `ef`: I2C has no check on its data. The recorder shows what was on
+the wires. The demo then loads the injector's engine twice more, while the other three
+keep the bus going: `edges.s` finds that a serial line runs at 57,600 baud, and `uart_rx.s` reads it.
+
+The recorder is checked against an onlooker written from the I2C rules, and sigrok reads the same
+bytes off the pins. The limits: a line can be pulled low but not forced high, the host must take
+two bytes of log for each byte on the bus, and none of this has met a real bus.
+
 ## 6. Verification
 
 ### 6.1 The idea: check everything against something written separately
@@ -334,8 +377,8 @@ through the chip's pins, on the gate-level netlist too.
 | How much of the RTL the tests reach | Verilator's line, branch, condition and toggle counts | `test/coverage.py` |
 | All of the tests | deliberately broken RTL and firmware | `test/mutation.py` |
 
-There are 538 software tests, 56 lockstep tests, 38 end-to-end tests, 19 sigrok checks, three
-formal proofs and 341 mutants. The RTL tests pass on two simulators, Icarus Verilog and
+There are 587 software tests, 59 lockstep tests, 40 end-to-end tests, 20 sigrok checks, three
+formal proofs and 373 mutants. The RTL tests pass on two simulators, Icarus Verilog and
 Verilator. All of it uses open-source tools.
 
 ### 6.2 Bus models, and a second opinion
@@ -350,7 +393,7 @@ But the models and the firmware were written for the same project, so both could
 misreading of a standard. [sigrok](https://sigrok.org) is a check on that: an open-source logic
 analyser, with protocol decoders written by other people for use on real hardware. `make sigrok`
 records the chip's pins during the end-to-end tests, hands each bus to sigrok, and compares all
-it reports, errors included, with what the test sent. It agrees on all 19 recordings, which
+it reports, errors included, with what the test sent. It agrees on all 20 recordings, which
 cover every protocol but Ethernet, for which it has no decoder. For example, it names the USB
 device's packets down to the keyboard report, reads the CAN frames with their acknowledgements,
 and calls the DALI commands "Query Ballast" and "Query Level". It checks what the signals say,
@@ -373,7 +416,8 @@ every stall, and every way a `wait` or `watch` can end, at least 50 times each.
 
 `test/test.py` uses only the chip's pins. An SPI host, with a clock that does not line up with
 the chip's, loads firmware and talks to device models on the pins. The same tests run on the
-gate-level netlist from the Tiny Tapeout flow: in the last run 38 of 38 passed.
+gate-level netlist from the Tiny Tapeout flow: in the last run 38 of 38 passed. (The two for bus
+debugging, which is firmware only, were written after it.)
 
 ### 6.5 Formal proofs
 
@@ -408,10 +452,10 @@ clock divider above a few thousand, so its top bits never counted.
 ### 6.7 Testing the tests
 
 `test/mutation.py` makes one small change at a time to the RTL or a firmware program and runs
-the tests; a change that survives is a gap in the tests. There are 225 firmware mutants, 32 in
-the host interface and the top level, and 82 in the engines and cluster, and all 339 are
+the tests; a change that survives is a gap in the tests. There are 257 firmware mutants, 32 in
+the host interface and the top level, and 82 in the engines and cluster, and all 371 are
 caught. The 20 mutants in the modules with formal properties are also run against the proofs
-alone, and all are caught; two of them no simulation test can see, which makes 341 in all.
+alone, and all are caught; two of them no simulation test can see, which makes 373 in all.
 
 ### 6.8 What the verification found
 
@@ -427,7 +471,7 @@ Each of these was found by the process, not by reading code:
 | an Ethernet station model with jitter | the first line decoder set its clock afresh at every edge, and lost frames with edges 8 ns out of place; and two bits close together came out as one strobe |
 | a formal proof | the host interface could make a register access on the first clock of a reset |
 | mutation | the USB device's receiver took an EOP straight after six 1s for the stuffed 0 that should come first, so it acknowledged a packet with a stuffing error |
-| mutation | an instruction in `jtag.s` that did nothing, a USB driver that could ask again for ever, and eighteen gaps in the tests, each now closed (`docs/verification.md` lists them) |
+| mutation | an instruction in `jtag.s` that did nothing, a USB driver that could ask again for ever, and twenty-two gaps in the tests, each now closed (`docs/verification.md` lists them) |
 | the Tiny Tapeout flow | the write path to program memory, which fanned out to every word (section 7) |
 
 ### 6.9 What is not covered
@@ -440,7 +484,8 @@ Each of these was found by the process, not by reading code:
   not model that; programs at one or two clocks per tick have to allow for it.
 - The bus models have rise times or jitter but are otherwise ideal: no ringing, and no noise but
   one 1-Wire bit flipped on purpose.
-- Ethernet has met only models: no line driver, transformer or cable, and no real station.
+- Ethernet has met only models: no line driver, transformer or cable, and no real station. The I2C
+  recorder and fault injector have met only clean edges; they have no filter for glitches.
 
 ## 7. Getting it through the flow
 
@@ -490,7 +535,8 @@ passes, and the precheck accepts them. 29% of the area is still free.
 - **Drive the real chip:** `sw/pemu/host.py` builds every SPI transaction and places programs in
   free blocks. `sw/board/pemu_board.py` does the same in MicroPython on the demo board.
 - **Protocol drivers for the host** are in `sw/pemu/`: `jtag.py`, `onewire.py`, `swd.py`,
-  `usb.py`, `usb_dev.py`, `can.py`, `dali.py` and `eth.py`.
+  `usb.py`, `usb_dev.py`, `can.py`, `dali.py` and `eth.py`; `debug.py` is for the bus debugging
+  programs.
 
 ## 9. How AI was used
 
@@ -580,7 +626,8 @@ Not done yet:
 | --- | --- |
 | `src/` | RTL; the formal properties sit at the end of three of its files |
 | `sw/pemu/` | instruction set, assembler, emulator, chip model, host side, protocol drivers |
-| `sw/programs/` | the twenty programs |
+| `sw/programs/` | the 23 programs |
+| `sw/demo.py` | four engines debugging a bus (`make demo`) |
 | `sw/tests/` | bus models and the software tests |
 | `sw/board/` | the MicroPython driver for the demo board |
 | `test/` | end-to-end tests, lockstep tests (`test/engine/`), the sigrok, coverage and mutation checks |

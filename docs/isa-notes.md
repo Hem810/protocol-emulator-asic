@@ -21,7 +21,8 @@ written, so the gaps show, and then fixes what was found:
   A low-speed USB device was then written against v4 frozen too, on two engines, with no change
   (see "v4, frozen: a USB device"), and then DALI, a line code no earlier program used (see
   "v4, frozen: DALI"). 10 Mbit/s Ethernet came last. It needed no instruction either, but it did
-  need hardware (see "v4, frozen: Ethernet").
+  need hardware (see "v4, frozen: Ethernet"). Three programs for debugging a bus followed, with
+  nothing changed (see "v4, frozen: debugging a bus").
 
 Every feature is used by at least one program. Ideas that no program needed were left out, and
 are listed below with the reason.
@@ -922,6 +923,40 @@ value is made when the CRC changes and kept in a flip-flop, so its 32 bits stay 
 length of a bit was tried and taken out, since nothing used it. With every edge off by
 the full 13.5 ns the receiver loses frames; it holds to 12 ns. The end of a carrier is seen 1.5
 bits after its last middle edge, and the transmitter's wait counts from there.
+
+## v4, frozen: debugging a bus
+
+Every program so far takes part in a protocol. These three watch or disturb one, which asks for
+something else: to follow a bus that will not wait, and to act on one exact clock of it.
+
+| Program | Instructions | Does |
+| --- | --- | --- |
+| `i2c_spy.s` | 43 (two blocks) | writes down START, STOP, every byte with its ACK, and where a byte was cut short |
+| `i2c_fault.s` | 42 (two blocks) | waits for an address, lets a number of clocks pass, and holds SDA or SCL low for one |
+| `edges.s` | 23 (one block) | times each level of an unknown line |
+
+*The recorder* must tell a STOP or START from data at any clock, so each wait for SCL to fall has
+SDA as its escape: `wait 0, SCL escape low` while SDA is high, `escape high` while it is low. That
+is v2's escape again, with one level for each wait. The log puts what an event is before its
+data, so the host never has to guess, and the most that can come at once, an ACK, a byte, a STOP and
+a START, is four bytes, which the FIFO holds. It cannot stretch the clock to wait for its host, so a
+full FIFO is the sign that something may have been lost.
+
+*The injector* keeps the address it waits for in the TX FIFO, not in a register: `peek` reads it
+again after each transfer that is not the one, and `pull` drops it when it is. The clocks are counted
+in X. A stretch is `watch` on the line the program itself holds, as in the 1-Wire reset pulse.
+
+*The timer* counts X down from 127 in a loop of two instructions, and pushes it when the level
+changes or when X has gone round. A byte per level is enough for the host to work out the speed.
+The first version was off by a different amount for each way into a loop. The delays on two
+instructions make the ways equally long, so that one formula holds and the errors do not add up.
+
+*A mistake the tests found:* the injector held the clock for one turn more than it was told,
+because `jmp xdec` came only at the end of the loop.
+
+*Limits.* An open-drain line can only be pulled low, so a 0 cannot be made a 1, nor an ACK a NACK.
+A fault can hit the address's ACK or the 28 bytes after it. One transfer is matched by its address
+only.
 
 ## Still open
 
