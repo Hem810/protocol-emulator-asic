@@ -1245,6 +1245,63 @@ async def test_i2c_controller_and_target_on_one_chip(dut):
 
 
 @cocotb.test()
+async def test_debugging_a_bus(dut):
+    """The I2C controller and target, the recorder and the fault injector, all on one chip's pins."""
+    from pemu.debug import I2cLog, force_low, stretch
+    from test_i2c_target import read, write, READ, WRITE
+
+    start_clock(dut)
+    names = ("i2c_controller.s", "i2c_target.s", "i2c_spy.s", "i2c_fault.s")
+    ls = Lockstep(dut, {e: load(name, 13 if e == 0 else None) for e, name in enumerate(names)}, label="bus debugging")
+    await ls.reset_and_load()
+    ls.send(b"\xff\xff", engine=1)  # the target's answers to a read
+    frames = write(WRITE, b"\x20\xff", stop=False) + read(2)
+    plain = "S 50w+ 20+ ff+ S 50r+ ff+ ff- P"
+    for command, text in (
+        (b"", plain),
+        (force_low(0x50, False, 2, 3), plain.replace("20+ ff+", "20+ f7+")),
+        (force_low(0x50, True, 1, 0), plain.replace("50r+ ff+", "50r+ fe+")),
+        (stretch(0x50, False, 1, 7, 20), plain),
+        (force_low(0x50, False, 4, 0), plain),  # the transfer is over before that
+        (force_low(0x51, False, 0, None), plain),  # and nothing has this address
+    ):
+        ls.send(command, engine=3)
+        for engine in (0, 2):
+            ls.inbox[engine].clear()
+        ls.send(b"".join(bytes([flags, data]) for data, flags in frames), engine=0)
+        ls.send(b"\xff\xff", engine=1)
+        for _ in range(25000):
+            await ls.clock(uio=0xFF)  # pull-ups
+            assert not ls.chip.uio_oe & ls.chip.uio_out & 0b1100, "nothing may drive an I2C line high"
+            if len(ls.inbox[0]) == 2 * len(frames) and ls.inbox[2].endswith(b"\x03"):
+                break
+        log = I2cLog()
+        log.feed(bytes(ls.inbox[2]))
+        assert str(log) == text
+        assert log.events[-2] == (0xFF, False) and READ == 0xA1
+    assert ls.chip.engines[3].flags == 0b11, "done, and too late"
+
+
+@cocotb.test()
+@cocotb.parametrize(clkdiv=[None, 3])
+async def test_edges(dut, clkdiv):
+    """The timer of unknown lines, on levels of random lengths."""
+    from pemu.debug import levels
+
+    start_clock(dut)
+    ls = Lockstep(dut, load("edges.s", clkdiv), label="edges")
+    await ls.reset_and_load()
+    rng = random.Random("edges")
+    lengths = [rng.choice([rng.randrange(6, 40), rng.randrange(6, 700), rng.randrange(250, 270)]) for _ in range(60)]
+    for n, length in enumerate([5, *lengths, 20]):
+        for _ in range(length):
+            await ls.tick(ui=((n + 1) & 1) << 3)
+    found = levels(bytes(ls.received), tick_ns=1)
+    assert len(found) == len(lengths)
+    assert all(abs(a - b) <= 5 for a, b in zip(lengths, found))
+
+
+@cocotb.test()
 async def test_four_protocols_at_once(dut):
     """UART out and back in, an SPI controller and WS2812 LEDs, each on its own engine."""
     start_clock(dut)

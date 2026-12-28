@@ -5,13 +5,17 @@ VENV := $(CURDIR)/.venv/bin
 
 SOURCES := project.v pemu_host.v pemu_cluster.v pemu_core.v pemu_engine.v pemu_fifo.v pemu_progmem.v pemu_manchester.v
 
-.PHONY: test test-sw test-rtl coverage formal mutation sigrok lint synth clean
+.PHONY: demo test test-sw test-rtl coverage formal mutation sigrok lint synth clean
 
 test: test-sw test-rtl
 
 # Assembler + emulator unit tests
 test-sw:
 	cd sw && $(VENV)/python -m pytest -q tests
+
+# Four engines debugging a bus, on the chip model
+demo:
+	cd sw && $(VENV)/python demo.py
 
 # cocotb RTL simulation (Icarus Verilog): the chip top level, then the four
 # engines in lockstep with the chip model

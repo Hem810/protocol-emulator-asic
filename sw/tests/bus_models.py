@@ -212,6 +212,81 @@ class I2cTarget:
         self.sda_low = not self._out >> 7
 
 
+class I2cMonitor:
+    """What an onlooker reads off an I2C bus, by the rules of the specification: SDA moving while
+    SCL is high is a START or a STOP, and a bit is SDA while SCL is high.
+
+    `events` holds "start", "stop", (byte, acknowledged) once the ninth clock is high, and
+    ("cut", n) before a START or STOP that comes after n whole bits of a byte, 1 to 8.
+    """
+
+    def __init__(self):
+        self.events: list = []
+        self._scl = self._sda = 1
+        self._bits: list[int] | None = None  # None between a STOP and a START
+
+    def step(self, scl: int, sda: int) -> None:
+        if scl and self._scl and sda != self._sda:
+            if self._bits is not None:
+                # The bit that is on the clock now is not a whole one: it changed.
+                whole = len(self._bits) - 1
+                if whole > 0:
+                    self.events.append(("cut", whole))
+            if sda == 0:
+                self.events.append("start")
+                self._bits = []
+            elif self._bits is not None:
+                self.events.append("stop")
+                self._bits = None
+        elif self._bits is not None and scl and not self._scl:
+            if len(self._bits) == 9:
+                self._bits = []
+            self._bits.append(sda)
+            if len(self._bits) == 9:
+                byte = sum(bit << (7 - n) for n, bit in enumerate(self._bits[:8]))
+                self.events.append((byte, sda == 0))
+        self._scl, self._sda = scl, sda
+
+
+def i2c_wave(events: list, low: int, high: int, setup: int = 1, hold: int = 0, free: int | None = None):
+    """(scl, sda) for every step of a bus on which `events` happen, in I2cMonitor's terms. SCL is
+    low for `low` steps and high for `high`; SDA moves `hold` steps after SCL falls, and not less
+    than `setup` before it rises; a START or STOP is `high` steps from the clock edges beside it,
+    and a STOP `free` steps from the next START."""
+    assert hold + setup <= low
+    free = low if free is None else free
+    sda = 1
+    out = [(1, 1)] * free
+
+    def clock(bit: int):
+        nonlocal sda
+        out.extend([(0, sda)] * hold)
+        sda = bit
+        out.extend([(0, sda)] * (low - hold))
+        out.extend([(1, sda)] * high)
+
+    for n, event in enumerate(events):
+        if event == "start":
+            if n and events[n - 1] != "stop":
+                clock(1)  # a repeated START: let both lines go high first
+            sda = 0
+            out.extend([(1, 0)] * high)
+        elif event == "stop":
+            if n and events[n - 1] != "start":
+                clock(0)
+            sda = 1
+            out.extend([(1, 1)] * free)
+        elif event[0] == "cut":
+            for i in range(event[1]):  # any bits will do
+                clock((n + i) & 1)
+        else:
+            byte, acknowledged = event
+            for i in range(7, -1, -1):
+                clock((byte >> i) & 1)
+            clock(int(not acknowledged))
+    return out
+
+
 # IEEE 1149.1 TAP controller: state -> (next state if TMS is 0, if TMS is 1).
 TAP_NEXT = {
     "Test-Logic-Reset": ("Run-Test/Idle", "Test-Logic-Reset"),

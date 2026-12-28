@@ -207,6 +207,20 @@ I2C_TARGET = ["Start", "Write", "Address write: 50", "ACK", "Data write: 20", "A
               "Start repeat", "Read", "Address read: 50", "ACK", "Data read: C3", "ACK", "Data read: 3C", "NACK"]
 # (test_i2c_target ends at that NACK, before the controller's STOP)
 
+
+def i2c_write(address: int, *data: tuple[int, bool], ack: bool = True) -> list[str]:
+    """A write to a device, with whether it acknowledged each byte."""
+    out = ["Start", "Write", f"Address write: {address:02X}", "ACK" if ack else "NACK"]
+    for byte, acknowledged in data:
+        out += [f"Data write: {byte:02X}", "ACK" if acknowledged else "NACK"]
+    return [*out, "Stop"]
+
+
+# With the fault injector: a transfer left alone, a bit forced low, and an ACK from nobody. These are
+# also the lines that the recorder on the same chip wrote down.
+I2C_FAULTS = [*i2c_write(0x50, (0x20, True), (0xFF, True)), *i2c_write(0x50, (0x20, True), (0xEF, True)),
+              *i2c_write(0x33, (0x01, False))]
+
 USB_ERRORS = "packet-stall:packet-reserved:packet-invalid:crc5-err:crc16-err:sync-err"
 USB = ("usb_signalling:dp=0:dm=1:signalling=low-speed,usb_packet:signalling=low-speed",
        "usb_packet=packet-setup:packet-in:packet-out:packet-data0:packet-data1:packet-ack:packet-nak:"
@@ -235,6 +249,7 @@ CHECKS = [
     ("I2C target", "test_i2c_target", [uio(2), uio(3)], 3, 20, 1, *I2C, I2C_TARGET),
     ("I2C, both on one chip", "test_i2c_controller_and_target_on_one_chip", [uio(2), uio(3)], 3, 20, 1, *I2C,
      [*I2C_TARGET, "Stop"]),
+    ("I2C, with faults injected", "test_debugging_a_bus", [uio(2), uio(3)], 3, 20, 1, *I2C, I2C_FAULTS),
     ("JTAG", "test_jtag", [uio(0, 1), uio(1, 0), uio(2), uio(3, 0)], None, 20, 1, "jtag:tms=0:tdi=1:tdo=2:tck=3",
      "jtag=bitstring-tdi:bitstring-tdo:update-ir:update-dr:test-logic-reset", JTAG),
     ("SWD", "test_swd", [uio(0, 1), uio(1)], None, 20, 1, "swd:swclk=0:swdio=1", "swd",

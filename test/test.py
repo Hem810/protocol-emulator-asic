@@ -40,7 +40,7 @@ from bus_models import (  # noqa: E402
     spi_controller_steps,
     uio_drive,
 )
-from pemu import can, dali, eth, onewire, swd, usb, usb_dev  # noqa: E402
+from pemu import can, dali, debug, eth, onewire, swd, usb, usb_dev  # noqa: E402
 from pemu import host  # noqa: E402
 from pemu.asm import assemble  # noqa: E402
 from pemu.emu import Emu  # noqa: E402
@@ -183,6 +183,12 @@ class Chip:
         """Load `prog` on an engine and run it."""
         await self.load(prog, engine)
         await self.run(engine)
+
+    async def drain(self, engine: int = 0) -> bytes:
+        """What the engine's RX FIFO holds now, for a program that cannot wait for its host."""
+        level = (await self.status(engine)).rx_level
+        assert level < host.FIFO_DEPTH, "a full FIFO may have lost something"
+        return (await self.transfer(host.read(host.REG_FIFO, level, engine)))[1:] if level else b""
 
     async def exchange(self, send: bytes, expect: int, engine: int = 0) -> bytes:
         """Feed `send` to an engine's program and collect `expect` bytes from it, as the FIFOs allow."""
@@ -1074,19 +1080,21 @@ async def test_uart_out_and_back_on_two_engines(dut):
     assert await chip.exchange(b"", 3, engine=1) == b"Hi!"
 
 
+async def attach_pull_ups(dut) -> None:
+    """Pull-ups on SCL (uio[2]) and SDA (uio[3]), and nothing else on the bus."""
+    while True:
+        await FallingEdge(dut.clk)
+        for bit in (2, 3):
+            assert uio_level(dut, bit, 0) != 1, "the chip must never drive an I2C line high"
+        dut.uio_in.value = (uio_level(dut, 2, 1) << 2) | (uio_level(dut, 3, 1) << 3)
+
+
 @cocotb.test(timeout_time=5, timeout_unit="ms")
 async def test_i2c_controller_and_target_on_one_chip(dut):
     chip = Chip(dut)
     await chip.reset()
 
-    async def pull_ups() -> None:  # on SCL (uio[2]) and SDA (uio[3]); nothing else on the bus
-        while True:
-            await FallingEdge(dut.clk)
-            for bit in (2, 3):
-                assert uio_level(dut, bit, 0) != 1, "the chip must never drive an I2C line high"
-            dut.uio_in.value = (uio_level(dut, 2, 1) << 2) | (uio_level(dut, 3, 1) << 3)
-
-    cocotb.start_soon(pull_ups())
+    cocotb.start_soon(attach_pull_ups(dut))
     await chip.load(firmware("i2c_controller.s"), engine=0)
     await chip.load(firmware("i2c_target.s"), engine=1)
     await chip.run(0, 1)
@@ -1097,6 +1105,66 @@ async def test_i2c_controller_and_target_on_one_chip(dut):
     assert replies[0::2] == bytes([i2c_link.WRITE, 0x20, 0x55, i2c_link.READ, 0xC3, 0x3C])
     assert [byte & 1 for byte in replies[1::2]] == [0, 0, 0, 0, 0, 1], "ACK levels the controller saw"
     assert await chip.exchange(b"", 2, engine=1) == b"\x20\x55", "what the target received"
+
+
+@cocotb.test(timeout_time=8, timeout_unit="ms")
+async def test_debugging_a_bus(dut):
+    """An I2C controller, a device, a recorder and a fault injector on one chip, on a bus of their own."""
+    chip = Chip(dut, half_ns=90)  # the recorder's log has to be read as fast as it comes
+    await chip.reset()
+    cocotb.start_soon(attach_pull_ups(dut))
+    CONTROLLER, TARGET, SPY, FAULT = range(4)
+    for engine, name in enumerate(("i2c_controller.s", "i2c_target.s", "i2c_spy.s", "i2c_fault.s")):
+        await chip.load(firmware(name), engine=engine)
+    await chip.run(*range(4))
+
+    async def transfer(frames: list) -> tuple[list, str]:
+        """What the controller saw, and what the recorder wrote down."""
+        command, seen, log = b"".join(bytes([flags, data]) for data, flags in frames), bytearray(), debug.I2cLog()
+        while len(seen) < 2 * len(frames) or not log.events or log.events[-1] != "stop":
+            log.feed(await chip.drain(SPY))
+            status = await chip.status(CONTROLLER)
+            if status.rx_level:
+                seen += (await chip.transfer(host.read(host.REG_FIFO, status.rx_level, CONTROLLER)))[1:]
+            elif command and status.tx_room:
+                await chip.transfer(host.write(host.REG_FIFO, command[: status.tx_room], CONTROLLER))
+                command = command[status.tx_room:]
+        return [(seen[i], not seen[i + 1] & 1) for i in range(0, len(seen), 2)], str(log)
+
+    write = i2c_link.write(i2c_link.WRITE, b"\x20\xff")
+    assert await transfer(write) == ([(0xA0, True), (0x20, True), (0xFF, True)], "S 50w+ 20+ ff+ P")
+    await chip.exchange(debug.force_low(ADDR, False, byte=2, bit=4), 0, engine=FAULT)
+    assert await transfer(write) == ([(0xA0, True), (0x20, True), (0xEF, True)], "S 50w+ 20+ ef+ P")
+    await chip.exchange(debug.force_low(0x33, False, byte=0, bit=None), 0, engine=FAULT)
+    assert (await transfer(i2c_link.write(0x33 << 1, b"\x01")))[1] == "S 33w+ 01- P", "nothing has this address"
+    assert (await chip.transfer(host.read(host.REG_FLAGS, 1, FAULT)))[1] == debug.DONE
+    assert await chip.exchange(b"", 4, engine=TARGET) == b"\x20\xff\x20\xef", "what the device was told"
+
+
+@cocotb.test(timeout_time=5, timeout_unit="ms")
+async def test_finds_the_speed_of_an_unknown_line(dut):
+    """The timer measures a serial line; the host works out its speed and loads the receiver for it."""
+    chip = Chip(dut, half_ns=90)
+    await chip.reset()
+    clocks = 434  # 115200 baud, which the program is not told
+    chip._ui(UART_RX, 1)
+    await chip.start(firmware("edges.s"))
+    sender, data = cocotb.start_soon(uart_send(chip, b"Hi!", clocks)), bytearray()
+    while not sender.done():
+        data += await chip.drain()
+    data += await chip.drain()
+    found = debug.levels(bytes(data))
+    assert len(found) == 19, "the levels of three bytes, up to the last rise"
+    bit = debug.bit_time(found)
+    assert abs(bit / (clocks * 20) - 1) < 0.005
+
+    receiver = firmware("uart_rx.s")
+    receiver.clkdiv = round(bit / 20 / 8)
+    await chip.start(receiver)
+    await ClockCycles(dut.clk, 500)
+    sender = cocotb.start_soon(uart_send(chip, b"OK", clocks))
+    assert await chip.exchange(b"", 2) == b"OK"
+    await sender
 
 
 @cocotb.test(timeout_time=5, timeout_unit="ms")
